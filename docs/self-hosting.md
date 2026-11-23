@@ -177,9 +177,11 @@ pnpm --filter @loop/web run dev --port 5190
 
 机器默认独享，所有者可以向指定空间成员共享使用权限。不要把管理员 API 令牌或旧的全局 daemon 令牌发给使用者。
 
-源码维护者可以运行 `./scripts/start-daemon.sh`，已有 `connection.json` 时直接沿用；可选本机配置路径由 `LOOP_CONFIG_PATH` 指定，默认 `~/.config/loop/loop.env`。daemon 不继承数据库与应用主密钥。
+源码维护者可以运行 `./scripts/start-daemon.sh`，已有 `connection.json` 时直接沿用。可选本机配置路径由 `LOOP_CONFIG_PATH` 指定，默认 `~/.config/loop/loop.env`。daemon 不继承数据库与应用主密钥。
 
 后台运行使用 `loopd start/stop/status`，日志与连接配置放在同一数据目录。重启和切换源码目录必须沿用原机器 ID 与 `LOOPD_HOME`（默认 `~/.loop-daemon`），否则不能恢复原会话。同一目录只能运行一个 daemon。
+
+`GITLAB_TOKEN` 按当前进程环境、`LOOP_CONFIG_PATH` 对应的配置文件、原数据目录里保存的值依次读取。daemon 用权限为 `600` 的 `LOOPD_HOME/gitlab-token` 保存生效的值。使用网页升级命令时，如果此前只给旧进程传过环境变量，安装器会在停止旧进程前尝试接回该值。
 
 便携包构建与上传见 [安装包说明](../scripts/daemon-release/README.md)。
 

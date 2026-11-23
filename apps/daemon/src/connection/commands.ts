@@ -1,6 +1,7 @@
 import { readConnection, saveConnection, gatewayUrl } from "./config.ts";
 import { LOOPD_VERSION } from "./version.ts";
 import { runningPid, startDaemon } from "./process.ts";
+import { loadGitLabToken } from "./gitlab-token.ts";
 
 export async function connectionCommand(cmd: string | undefined, flag: (name:string)=>string|undefined, dataDir: string): Promise<boolean> {
   if (cmd === "connect" || cmd === "configure") {
@@ -22,6 +23,10 @@ export async function connectionCommand(cmd: string | undefined, flag: (name:str
     return true;
   }
   if (cmd === "start") { await startDaemon(dataDir);return true; }
+  if (cmd === "prepare-update") {
+    loadGitLabToken(dataDir, runningPid(dataDir) ?? undefined);
+    return true;
+  }
   if (cmd === "stop") {
     const pid=runningPid(dataDir);
     if (pid) { process.kill(pid,"SIGTERM"); console.log("已请求守护进程停止，请等待正在运行的操作结束。"); }
@@ -34,6 +39,6 @@ export async function connectionCommand(cmd: string | undefined, flag: (name:str
     return true;
   }
   if (cmd === "--version" || cmd === "version") { console.log(`loopd ${LOOPD_VERSION}`);return true; }
-  if (cmd === "--help" || cmd === "help") { console.log("用法：loopd connect --gateway <网站地址> --code <连接码>\nloopd start | stop | status | serve\n先在网站机器页面添加机器；运行任务还需要 git、已登录的代码托管工具与智能体。");return true; }
+  if (cmd === "--help" || cmd === "help") { console.log("用法：loopd connect --gateway <网站地址> --code <连接码>\nloopd start | stop | status | serve | prepare-update\n先在网站机器页面添加机器；运行任务还需要 git、已登录的代码托管工具与智能体。");return true; }
   return false;
 }

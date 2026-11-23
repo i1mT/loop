@@ -11,10 +11,19 @@ test('安装脚本：失败保留旧版，手动更新复用缓存并重启',()=
  try {
   const bin=join(scratch,'bin');const fixture=join(scratch,'fixture');const home=join(scratch,'用户 HOME');
   mkdirSync(bin);mkdirSync(join(fixture,'bin'),{recursive:true});mkdirSync(home);
+  const dataDir=join(scratch,'machine data');mkdirSync(dataDir);
   writeFileSync(join(fixture,'bin/loopd'),`#!/bin/sh
 case "\${1:-}" in
   status) printf '%s\\n' '{"running":false}' ;;
-  stop|start) printf '%s\\n' "$1" >> "$MOCK_CALLS" ;;
+  --help) printf '%s\\n' 'loopd prepare-update' ;;
+  prepare-update)
+    [ -z "\${MOCK_PREPARE_FAILURE:-}" ] || exit 1
+    printf '%s\\n' 'prepare-update' >> "$MOCK_CALLS"
+    printf '%s' 'fixture-token' > "$LOOPD_HOME/gitlab-token" ;;
+  stop) printf '%s\\n' 'stop' >> "$MOCK_CALLS" ;;
+  start)
+    [ "\${GITLAB_TOKEN:-}" = 'fixture-token' ] || exit 1
+    printf '%s\\n' 'start' >> "$MOCK_CALLS" ;;
   *) printf '%s\\n' 'fixture loopd' ;;
 esac
 `,{mode:0o755});
@@ -34,7 +43,8 @@ else writeFileSync(args[args.indexOf('-o')+1],process.env.MOCK_CORRUPT ? Buffer.
   const curl=readFileSync(join(bin,'curl'),'utf8').replace("import {readFileSync,writeFileSync,appendFileSync} from 'node:fs';","const {readFileSync,writeFileSync,appendFileSync}=require('node:fs');");
   writeFileSync(join(bin,'curl'),curl);chmodSync(join(bin,'curl'),0o755);
   const calls=join(scratch,'calls');
-  const env={...process.env,HOME:home,PATH:bin+':'+dirname(process.execPath)+':/usr/bin:/bin',MOCK_SHA:sha,MOCK_ARCHIVE:archive,MOCK_CALLS:calls};
+  const env={...process.env,HOME:home,LOOPD_HOME:dataDir,PATH:bin+':'+dirname(process.execPath)+':/usr/bin:/bin',MOCK_SHA:sha,MOCK_ARCHIVE:archive,MOCK_CALLS:calls};
+  delete env.GITLAB_TOKEN;
   const installer=resolve(import.meta.dirname,'../../apps/web/public/install.sh');
   const run=(overrides={},args=[])=>spawnSync('/bin/sh',[installer,'--gateway','https://install.example.test',...args],{env:{...env,...overrides},encoding:'utf8'});
   const installed=run();assert.equal(installed.status,0,installed.stderr);
@@ -49,10 +59,14 @@ else writeFileSync(args[args.indexOf('-o')+1],process.env.MOCK_CORRUPT ? Buffer.
   const prepared=run({MOCK_VERSION:'1.1.0'},['--prepare','1.1.0']);
   assert.equal(prepared.status,0,prepared.stderr);
   assert.equal(readFileSync(command,'utf8'),before);
+  const failedPreparation=run({MOCK_VERSION:'1.1.0',MOCK_PREPARE_FAILURE:'1'},['--update']);
+  assert.notEqual(failedPreparation.status,0);
+  assert.equal(readFileSync(command,'utf8'),before);
+  assert.doesNotMatch(readFileSync(calls,'utf8'),/^stop$/m);
   const updated=run({MOCK_VERSION:'1.1.0'},['--update']);
   assert.equal(updated.status,0,updated.stderr);
   assert.match(readFileSync(command,'utf8'),/1\.1\.0/);
-  assert.match(readFileSync(calls,'utf8'),/stop\nstart\n$/);
+  assert.match(readFileSync(calls,'utf8'),/prepare-update\nstop\nstart\n$/);
   const unsupported=run({MOCK_OS:'Windows_NT'});assert.notEqual(unsupported.status,0);assert.match(unsupported.stderr,/WSL2/);
  }finally {rmSync(scratch,{recursive:true,force:true});}
 });

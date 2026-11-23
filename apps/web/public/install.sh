@@ -49,6 +49,18 @@ launcher="${HOME}/.local/bin/loopd"
 if [ "$update" -eq 1 ]; then
   [ -x "$launcher" ] || { printf '找不到已安装的 loopd，请先安装。\n' >&2; exit 1; }
   cp "$launcher" "$tmp/previous"
+  candidate="$root/versions/$version/bin/loopd"
+  # 新版能在旧进程退出前接回启动时传入的 GitLab 凭证。
+  case "$("$candidate" --help)" in
+    *prepare-update*)
+      "$candidate" prepare-update
+      token_file="${LOOPD_HOME:-$HOME/.loop-daemon}/gitlab-token"
+      if [ -r "$token_file" ] && [ "${GITLAB_TOKEN+x}" != x ]; then
+        IFS= read -r GITLAB_TOKEN < "$token_file" || :
+        export GITLAB_TOKEN
+      fi
+      ;;
+  esac
   "$launcher" stop
   waited=0
   while :; do
