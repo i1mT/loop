@@ -189,7 +189,7 @@ type Claim = {
     reattach: boolean;
     job: "work" | "publish" | "delivery";
     headSha?: string;
-    delivery?: { stage: string; state: DeliveryState; settings: DeliverySettings | null };
+    delivery?: { stage: string; state: DeliveryState; settings: DeliverySettings | null; blockedError?: string | null };
     approvedSha: string | null;
     /** PR 合并提交：恢复后 PR 信息可能被清掉，有这个就能直接重试发布 */
     mergeSha: string | null;
@@ -373,7 +373,7 @@ export async function serve(opts: ServeOptions): Promise<(() => Promise<void>) |
         }>("POST", "/api/daemon/claim", {
           daemonId: opts.daemonId,
           version: LOOPD_VERSION,
-          capabilities: { ...DAEMON_CAPABILITIES, previewRepair: true },
+          capabilities: { ...DAEMON_CAPABILITIES, previewRepair: true, deliveryObservation: true },
           acceptInquiry: !inquiryJob && running() < concurrency,
           delivering: [...publishing.values()].filter((p) => !p.done).map((p) => p.taskId),
           holding: [
@@ -1244,11 +1244,18 @@ async function runDelivery(ctx: Ctx, claim: Claim, lease: PublishLease): Promise
     const wt = { path: meta.cwd, branch: meta.branch, base: meta.base };
     step = await advanceDelivery({
       stage, state: delivery.state, settings: delivery.settings, forge, githubRepo: t.githubRepo,
-      repoDir: meta.repo, wt, prNumber: t.prNumber, head: t.headSha ?? null, active: () => !lease.lost,
+      repoDir: meta.repo, wt, prNumber: t.prNumber, head: t.headSha ?? null, blockedError: delivery.blockedError, active: () => !lease.lost,
       candidates: async () => {
         const result = await ctx.gw.call<{ tasks: (ReleaseTask & { sha: string })[] }>("POST", route, { ...auth, candidates: true });
         if (result.status !== 200) throw new Error("无法读取当前待发布的任务");
         return result.data.tasks;
+      },
+      reserveRetry: async (retry) => {
+        const result = await ctx.gw.call<{ status: "reserved" | "waiting" | "blocked" }>("POST", route, {
+          daemonId: auth.daemonId, retry: { ...retry, round: auth.round },
+        });
+        if (result.status !== 200 || !result.data.status) throw new Error("无法取得共享流水线的重跑名额");
+        return result.data.status;
       },
       check: async () => {
         const command = projectCommands(wt.path).test;
@@ -1266,7 +1273,7 @@ async function runDelivery(ctx: Ctx, claim: Claim, lease: PublishLease): Promise
       await forge.deleteRemoteBranch({ repoDir: meta.repo, branch: meta.branch });
     }
   } catch (error) {
-    step = { next: stage, state: {}, error: (error as Error).message.split("\n")[0] };
+    step = { next: stage, state: {}, error: delivery.blockedError ?? (error as Error).message.split("\n")[0] };
   }
   await lease.forwarding?.catch(() => undefined);
   await forwardPublishEvents(ctx, lease).catch(() => undefined);

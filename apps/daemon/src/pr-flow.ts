@@ -93,6 +93,7 @@ export async function syncAndMerge(ctx: MergeCtx): Promise<MergeOutcome> {
   // 先看 PR 状态：已经合并（例如上次合并后崩溃）就直接继续，不能再同步——主分支里已经有它的 squash 提交，
   // 此时 rebase 会改变提交，被误判成"需要重新审核"。
   let state = await ctx.forge.prInfo(info);
+  if (state.base && state.base !== ctx.mainBranch) return { outcome: "failed", detail: `PR #${ctx.prNumber} 的目标分支不是 ${ctx.mainBranch}` };
   if (state.state === "CLOSED") return { outcome: "failed", detail: `PR #${ctx.prNumber} 已被关闭，未合并` };
   if (state.state === "MERGED") {
     if (!state.mergeSha) return { outcome: "failed", detail: `PR #${ctx.prNumber} 已合并，但拿不到合并提交` };

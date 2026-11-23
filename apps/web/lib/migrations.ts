@@ -277,6 +277,13 @@ export const MIGRATIONS: string[][] = [
       answer TEXT, commit_sha TEXT, finished_at BIGINT)`,
     `CREATE INDEX IF NOT EXISTS feishu_inquiry_pending ON feishu_project_inquiries(machine_id,created_at) WHERE finished_at IS NULL`,
   ],
+  [
+    `CREATE TABLE IF NOT EXISTS delivery_pipeline_retries (
+      project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+      repo TEXT NOT NULL, branch TEXT NOT NULL, sha TEXT NOT NULL, run_id TEXT NOT NULL,
+      attempt TEXT NOT NULL, reserved_at BIGINT NOT NULL,
+      PRIMARY KEY(project_id,repo,branch,sha,run_id,attempt))`,
+  ],
 ];
 
 

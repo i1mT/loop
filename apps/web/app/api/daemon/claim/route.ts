@@ -14,7 +14,7 @@ export async function POST(req: Request) {
     version?: string;
     holding?: string[];
     delivering?: string[];
-    capabilities?: { technicalPlan?: boolean; delivery?: boolean; previewRepair?: boolean; projectInquiry?: boolean };
+    capabilities?: { technicalPlan?: boolean; delivery?: boolean; previewRepair?: boolean; projectInquiry?: boolean; deliveryObservation?: boolean };
     acceptInquiry?: boolean;
   }>(req);
   if (!body?.daemonId) return fail(400, "需要 daemonId");
@@ -29,6 +29,7 @@ export async function POST(req: Request) {
     body.version,
     body.capabilities?.previewRepair === true,
     body.capabilities?.projectInquiry === true,
+    body.capabilities?.deliveryObservation === true,
   );
   const db = await getDb();
   const inquiry = !r && body.acceptInquiry === true && body.capabilities?.projectInquiry === true

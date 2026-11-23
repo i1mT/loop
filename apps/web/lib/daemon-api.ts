@@ -44,6 +44,7 @@ export async function claim(
   version?: string,
   supportsPreviewRepair = false,
   supportsProjectInquiry = false,
+  supportsDeliveryObservation = false,
 ): Promise<{
   task: Record<string, unknown>;
   leaseId: string;
@@ -58,8 +59,9 @@ export async function claim(
     : "";
   const supported = claimCompatibilitySql(capabilities) + (supportsDelivery
     ? ` AND (t.stage NOT IN ('preview_deploy','preview_test','production_review','production_deploy','production_test') OR EXISTS (
-       SELECT 1 FROM task_delivery d WHERE d.task_id=t.id AND d.round=t.round AND d.next_at<=${t}
-         AND (t.error IS NULL OR d.state->>'productionMerge' IS NOT NULL AND t.stage IN ('preview_deploy','preview_test')${legacyPreviewFailure})))`
+       SELECT 1 FROM task_delivery d WHERE d.task_id=t.id AND d.round=t.round
+         AND ((d.next_at<=${t} AND (t.error IS NULL${supportsDeliveryObservation ? " OR t.error IS NOT NULL" : ""}))
+           OR d.state->>'productionMerge' IS NOT NULL AND t.stage IN ('preview_deploy','preview_test','production_review')${legacyPreviewFailure})))`
     : "");
   await touchMachine(db, daemonId, capabilities, version);
   await resumeAfterPublish(daemonId);
@@ -93,7 +95,8 @@ export async function claim(
              OR (t.stage = 'reviewing' AND t.head_sha IS NULL AND NOT EXISTS (SELECT 1 FROM leases l WHERE l.task_id=t.id AND l.released=0 AND l.expires_at>?)))
          ${supported}
          ${delivering.length ? `AND t.id NOT IN (${delivering.map(() => "?").join(",")})` : ""}
-         ORDER BY CASE WHEN t.stage='approved' THEN 0 WHEN t.priority='urgent' THEN 0 ELSE 1 END, t.created_at ASC LIMIT 1`,
+         ORDER BY CASE WHEN t.error IS NOT NULL AND t.stage IN ('preview_deploy','preview_test','production_review','production_deploy','production_test') THEN 2
+           WHEN t.stage='approved' OR t.priority='urgent' THEN 0 ELSE 1 END, t.created_at ASC LIMIT 1`,
       )
       .bind(daemonId, t, t, t, ...delivering)
       .first<TaskRow>();
@@ -173,7 +176,10 @@ export async function claim(
       repoPath: task.execution_snapshot ? task.execution_path ?? null : project?.local_path ?? null,
       githubRepo: delivery?.repo ?? project?.github_repo ?? null,
       mainRef: delivery ? "dev" : project?.main_ref ?? "main",
-      delivery: delivery ? { stage: task.stage, state: delivery.state, settings: job === "delivery" ? project?.delivery_settings ?? null : null } : null,
+      delivery: delivery ? {
+        stage: task.stage, state: delivery.state, settings: job === "delivery" ? project?.delivery_settings ?? null : null,
+        blockedError: supportsDeliveryObservation && !(supportsPreviewRepair && task.stage === "preview_test" && task.error === "智能体没有返回明确的测试通过结果") ? task.error : null,
+      } : null,
       branch: task.branch,
       prNumber: task.pr_number,
       prUrl: task.pr_url,

@@ -28,7 +28,9 @@ interface DeliveryContext {
   wt: Worktree;
   prNumber: number | null;
   head: string | null;
+  blockedError?: string | null;
   candidates: () => Promise<(ReleaseTask & { sha: string })[]>;
+  reserveRetry: (retry: { branch: "dev" | "main"; sha: string; runId: string; attempt: string }) => Promise<"reserved" | "waiting" | "blocked">;
   test: (prompt: string) => Promise<EnvironmentTestResult>;
   check: () => Promise<void>;
   active: () => boolean;
@@ -43,8 +45,15 @@ export async function advanceDelivery(ctx: DeliveryContext): Promise<DeliverySte
   const { state, stage, settings, forge, githubRepo, repoDir, wt } = ctx;
   const step = (next: Stage = stage, data: DeliveryState = {}, rest: Partial<DeliveryStep> = {}): DeliveryStep => ({ next, state: data, ...rest });
   const fetch = () => forge.fetch(repoDir);
+  const blocked = () => step(stage, {}, { error: ctx.blockedError ?? undefined });
   if (state.productionMerge && ["preview_deploy", "preview_test", "production_review"].includes(stage)) return step("production_deploy", { productionMerge: state.productionMerge, release: state.release });
+  if (stage !== "production_test") await fetch();
+  if (!state.productionMerge && stage !== "production_test") {
+    const reconciled = await observeMerges(ctx);
+    if (reconciled) return reconciled;
+  }
   if (stage === "preview_deploy" && !state.previewMerge) {
+    if (ctx.blockedError) return blocked();
     if (!ctx.prNumber || !ctx.head) throw new Error("缺少任务 PR/MR 或提交");
     let head = ctx.head;
     for (let attempt = 0; attempt < 3 && ctx.active(); attempt++) {
@@ -66,19 +75,31 @@ export async function advanceDelivery(ctx: DeliveryContext): Promise<DeliverySte
     const environment = preview ? settings.preview : settings.production;
     const query = { githubRepo, branch, cwd: repoDir, workflow: environment.workflow };
     if (!forge.pipeline) throw new Error("当前代码托管平台无法查询流水线");
-    await fetch();
     const latest = await ref(repoDir, branch);
-    const candidate = await contains(repoDir, sha, latest) ? latest : sha;
-    let run = await forge.pipeline({ ...query, sha: candidate });
-    let deployedSha = candidate;
-    if (!run && candidate !== sha) {
-      const previous = await forge.pipeline({ ...query, sha });
-      if (previous?.status === "success") {
-        run = previous;
-        deployedSha = sha;
+    if (!await contains(repoDir, sha, latest)) {
+      return step(stage, {}, { error: `${branch} 当前已不包含合并提交 ${sha.slice(0, 8)}，请核对分支历史。` });
+    }
+    let run = await forge.pipeline({ ...query, sha: latest });
+    let deployedSha = latest;
+    if (run?.status !== "success" && latest !== sha) {
+      const previous = await coveringDeployment(ctx, query, sha, latest);
+      if (previous) ({ run, sha: deployedSha } = previous);
+      else if (!run) {
+        const exact = await forge.pipeline({ ...query, sha });
+        if (exact?.status === "success") { run = exact; deployedSha = sha; }
       }
     }
     const data = preview ? { previewRun: run, previewSha: deployedSha } : { productionRun: run, productionSha: deployedSha };
+    if (ctx.blockedError) {
+      if (run?.status === "success") return step(preview ? "preview_test" : "production_test", data);
+      if (run?.status === "pending") return step(stage, data, { delay: true });
+      const previous = preview ? state.previewRun : state.productionRun;
+      if (run && (run.id !== previous?.id || run.status !== previous?.status)) {
+        const detail = await forge.pipelineFailure?.({ ...query, sha: deployedSha, id: run.id }).catch(() => undefined);
+        return step(stage, data, { error: `部署流水线 ${run.url} ${run.status === "failed" ? "失败" : run.status === "cancelled" ? "已取消" : "已跳过"}。${detail?.reason ?? ""}` });
+      }
+      return blocked();
+    }
     if (!run || run.status === "pending") return step(stage, data, { delay: true });
     if (run.status === "failed" || run.status === "cancelled") {
       return recoverPipeline(ctx, { ...query, sha: deployedSha }, run, data);
@@ -95,9 +116,12 @@ export async function advanceDelivery(ctx: DeliveryContext): Promise<DeliverySte
       await fetch();
       const latest = await ref(repoDir, branch);
       if (latest === sha || !await contains(repoDir, sha, latest)) return false;
-      return (await forge.pipeline?.({ githubRepo, branch, sha: latest, workflow: environment.workflow, cwd: repoDir }))?.status === "success";
+      const query = { githubRepo, branch, workflow: environment.workflow, cwd: repoDir };
+      if ((await forge.pipeline?.({ ...query, sha: latest }))?.status === "success") return true;
+      return !!await coveringDeployment(ctx, query, sha, latest, sha);
     };
     if (await moved()) return step(preview ? "preview_deploy" : "production_deploy");
+    if (ctx.blockedError) return blocked();
     if (!ctx.active()) throw new Error("任务租约已失效");
     await git(wt.path, "reset", "--hard", sha);
     if (!ctx.active()) throw new Error("任务租约已失效");
@@ -114,7 +138,7 @@ export async function advanceDelivery(ctx: DeliveryContext): Promise<DeliverySte
     return step(preview ? "production_review" : "published", data);
   }
 
-  await fetch();
+  if (ctx.blockedError) return blocked();
   const dev = await ref(repoDir, "dev");
   const scope = { githubRepo, cwd: repoDir };
   if (stage === "production_deploy") {
@@ -122,6 +146,7 @@ export async function advanceDelivery(ctx: DeliveryContext): Promise<DeliverySte
     if (!release || !state.productionApproval) return step("production_review");
     let pr = await forge.prInfo({ ...scope, number: release.number });
     if (pr.state === "OPEN") {
+      if (pr.base && pr.base !== "main") return step("production_review", { productionApproval: null, release: null });
       if (dev !== state.productionApproval) return step("production_review", { productionApproval: null, release: null });
       const tasks = await included(ctx, dev);
       if (release.tasks.some((task) => task.verification) && batchStatus(release.tasks) !== batchStatus(tasks)) {
@@ -145,13 +170,6 @@ export async function advanceDelivery(ctx: DeliveryContext): Promise<DeliverySte
     return step(stage, { productionMerge: pr.mergeSha, release: { ...release, head, tasks } });
   }
 
-  if (state.release) {
-    const pr = await forge.prInfo({ ...scope, number: state.release.number });
-    if (pr.state === "MERGED" && pr.mergeSha && await contains(repoDir, state.previewMerge!, pr.head ?? state.release.head)) {
-      const head = pr.head ?? state.release.head;
-      return step("production_deploy", { productionMerge: pr.mergeSha, release: { ...state.release, head, tasks: await included(ctx, head) } });
-    }
-  }
   let pr: PrRef | null = await forge.findPr({ ...scope, head: "dev", base: "main" });
   const tasks = await included(ctx, dev);
   if (!pr && ctx.active()) {
@@ -163,6 +181,59 @@ export async function advanceDelivery(ctx: DeliveryContext): Promise<DeliverySte
     }
   }
   return step(stage, { release: pr ? { ...pr, head: dev, tasks } : null }, { delay: true });
+}
+
+async function coveringDeployment(ctx: DeliveryContext, query: Omit<PipelineQuery, "sha">, required: string, latest: string, exclude?: string) {
+  const { forge, repoDir } = ctx;
+  const deployments = await forge.successfulDeployments?.(query).catch(() => []);
+  for (const deployment of deployments ?? []) {
+    if (deployment.sha !== exclude && await contains(repoDir, required, deployment.sha) && await contains(repoDir, deployment.sha, latest)) return deployment;
+  }
+}
+
+async function observeMerges(ctx: DeliveryContext): Promise<DeliveryStep | undefined> {
+  const { state, stage, repoDir, forge, githubRepo } = ctx;
+  const scope = { githubRepo, cwd: repoDir };
+  const dev = await ref(repoDir, "dev");
+  const main = await ref(repoDir, "main");
+  let previewMerge = state.previewMerge;
+  if (!previewMerge && stage === "preview_deploy") {
+    if (ctx.head && await contains(repoDir, ctx.head, dev)) previewMerge = ctx.head;
+    else if (ctx.prNumber) {
+      const pr = await forge.prInfo({ ...scope, number: ctx.prNumber });
+      if (pr.state === "MERGED" && pr.base === "dev" && pr.mergeSha && await contains(repoDir, pr.mergeSha, dev)) previewMerge = pr.mergeSha;
+    }
+  }
+  if (!previewMerge) return;
+
+  // 已获批准且仍打开的发布请求继续按批准版本执行。已发生的外部合并则按实际提交记录。
+  const release = state.release;
+  const pr = release ? await forge.prInfo({ ...scope, number: release.number }) : null;
+  if (release && pr?.state === "MERGED" && pr.base === "main" && pr.mergeSha && pr.head
+    && await contains(repoDir, previewMerge, pr.head) && await contains(repoDir, pr.mergeSha, main)) {
+    return observedProduction(ctx, previewMerge, pr.mergeSha, { number: release.number, url: release.url, head: pr.head });
+  }
+  const approvedBatch = stage === "production_deploy" && pr?.state === "OPEN" && !ctx.blockedError ? state.productionApproval : null;
+  const required = approvedBatch || previewMerge;
+  if (await contains(repoDir, required, main) && await contains(repoDir, previewMerge, main)) {
+    return observedProduction(ctx, previewMerge, required);
+  }
+  for (const merged of await forge.mergedReleases?.(scope) ?? []) {
+    if (await contains(repoDir, previewMerge, merged.head) && (!approvedBatch || await contains(repoDir, approvedBatch, merged.head))
+      && await contains(repoDir, merged.mergeSha, main)) {
+      return observedProduction(ctx, previewMerge, merged.mergeSha, merged);
+    }
+  }
+  if (!state.previewMerge) return { next: stage, state: { previewMerge } };
+}
+
+async function observedProduction(ctx: DeliveryContext, previewMerge: string, productionMerge: string, pr?: PrRef & { head: string }): Promise<DeliveryStep> {
+  return { next: "production_deploy", state: {
+    previewMerge,
+    productionMerge,
+    productionApproval: null,
+    release: pr ? { number: pr.number, url: pr.url, head: pr.head, tasks: await included(ctx, pr.head) } : null,
+  } };
 }
 
 const MAX_PIPELINE_RETRIES = 2;
@@ -195,7 +266,8 @@ function requestRepair(ctx: DeliveryContext, environment: DeliveryRecovery["envi
 
 async function recoverPipeline(ctx: DeliveryContext, query: PipelineQuery, run: DeploymentRun, state: DeliveryState): Promise<DeliveryStep> {
   const { forge, stage } = ctx;
-  const environment = query.branch === "dev" ? "preview" : "production";
+  const branch = query.branch === "dev" ? "dev" : "main";
+  const environment = branch === "dev" ? "preview" : "production";
   const history = ctx.state.recovery ?? [];
   const block = (reason: string): DeliveryStep => ({
     next: stage, state: { ...state, recovery: [...history, { environment, sha: query.sha, runId: run.id, action: "blocked", reason }] }, error: reason,
@@ -219,7 +291,11 @@ async function recoverPipeline(ctx: DeliveryContext, query: PipelineQuery, run: 
         ? { next: stage, state, delay: true }
         : block(`托管平台还未显示本次重跑。请查看流水线状态。\n${reason}`);
     }
-    // 先记录重跑意图，再调用托管平台。恢复时以流水线尝试号或失败 job ID 判断是否已重跑。
+    if (!ctx.active()) return { next: stage, state, delay: true };
+    // 同一流水线可能由多台机器上的任务共同观察，重跑前必须占用网关记录的名额。
+    const reservation = await ctx.reserveRetry({ branch, sha: query.sha, runId: run.id, attempt: run.attempt ?? failure.retryKey });
+    if (reservation === "waiting") return { next: stage, state, delay: true };
+    if (reservation === "blocked") return block(`共享流水线本轮已请求重跑，或已用完该提交的自动重跑次数。\n${reason}`);
     if (!ctx.active()) return { next: stage, state, delay: true };
     try {
       await forge.retryPipeline(input);

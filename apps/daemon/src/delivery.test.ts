@@ -8,10 +8,12 @@ import { FakeForge } from "./testing/fake-forge.ts";
 import { git, tempDir } from "./testing/fixtures.ts";
 import { createWorktree } from "./worktree.ts";
 import { publishBranch } from "./pr-flow.ts";
-import type { PipelineFailure, PipelineQuery } from "./forge.ts";
+import type { Forge, PipelineFailure, PipelineQuery } from "./forge.ts";
 
 class DeploymentForge extends FakeForge {
   runs = new Map<string, DeploymentRun>();
+  mergedReleases?: Forge["mergedReleases"];
+  successfulDeployments?: Forge["successfulDeployments"];
   failure: PipelineFailure = { retryKey: "job-1", reason: "部署", logs: "HTTP 503", kind: "transient" };
   retryCalls = 0;
   async pipelineFailure() { return this.failure; }
@@ -41,7 +43,7 @@ test("预览失败修复后重新合入 dev，通过才准备生产 PR", async (
   let reply: EnvironmentTestResult = { verdict: "failed", output: "字号仍不对。" };
   const run = (stage: DeliveryStage, state: DeliveryState) => advanceDelivery({
     stage, state, settings, forge, githubRepo, repoDir, wt, prNumber: currentPr.pr.number, head: currentPr.head,
-    candidates: async () => candidates, check: async () => {}, active: () => true,
+    candidates: async () => candidates, reserveRetry: async () => "reserved", check: async () => {}, active: () => true,
     test: async (prompt) => { tests.push(prompt); return reply; },
   });
   let previewMerge = (await run("preview_deploy", {})).state.previewMerge!;
@@ -128,4 +130,54 @@ test("预览失败修复后重新合入 dev，通过才准备生产 PR", async (
   assert.equal(repeated.next, "production_test");
   assert.match(repeated.error ?? "", /同一问题已自动修复 3 次/);
   assert.equal(forge.mergeCalls, 3, "生产修复不会直接更新 main");
+});
+
+test("外部合并进入生产部署，多任务能识别包含各自改动的同一次成功部署", async () => {
+  const forge = new DeploymentForge();
+  const githubRepo = "example/demo";
+  const dataDir = tempDir("loop-delivery-external-");
+  const repoDir = await forge.ensureCheckout({ githubRepo, dataDir });
+  git(repoDir, "push", "origin", "HEAD:dev");
+  await forge.fetch(repoDir);
+  const wt = await createWorktree({ repo: repoDir, dataDir, taskId: "external", mainRef: "origin/dev" });
+  const env = { url: "https://example.com", username: "tester", password: "example", workflow: "deploy.yml" };
+  const scope = { githubRepo, cwd: repoDir };
+  const candidates: (ReleaseTask & { sha: string })[] = [];
+  for (const id of ["one", "two"]) {
+    writeFileSync(join(wt.path, id), id);
+    git(wt.path, "add", id);
+    git(wt.path, "commit", "-m", id);
+    candidates.push({ id, round: 1, title: id, sha: git(wt.path, "rev-parse", "HEAD").trim() });
+  }
+  git(wt.path, "push", "origin", "HEAD:dev");
+  const release = await forge.createPr({ ...scope, head: "dev", base: "main", title: "发布", body: "" });
+  const head = forge.remoteHead("dev")!;
+  await forge.mergePr({ number: release.number, matchHead: head });
+  const productionMerge = forge.remoteHead("main")!;
+  assert.notEqual(productionMerge, head, "外部 squash 合并改变了提交号");
+  forge.mergedReleases = async () => [{ ...release, head, mergeSha: productionMerge }];
+  const success = { status: "success", id: "42", url: "https://example.com/run/42" } as const;
+  const deployedSha = forge.advanceMain("readme", "updated");
+  const failedSha = forge.advanceMain("other", "failure");
+  forge.runs.set(`main:${failedSha}`, { ...success, id: "43", status: "failed" });
+  forge.successfulDeployments = async () => [{ sha: deployedSha, run: success }];
+  const run = (stage: DeliveryStage, state: DeliveryState, taskHead: string) => advanceDelivery({
+    stage, state, forge, githubRepo, repoDir, wt, prNumber: null, head: taskHead,
+    settings: { preview: env, production: env }, candidates: async () => candidates,
+    blockedError: "之前的步骤失败", check: async () => {}, active: () => true,
+    reserveRetry: async () => { throw new Error("观察阶段不得请求部署或重跑"); },
+    test: async () => { throw new Error("部署完成前不能开始回归"); },
+  });
+  for (const candidate of candidates) {
+    const observed = await run("preview_deploy", {}, candidate.sha);
+    assert.equal(observed.next, "production_deploy");
+    assert.equal(observed.state.previewMerge, candidate.sha);
+    assert.equal(observed.state.productionMerge, productionMerge);
+    assert.deepEqual(observed.state.release?.tasks.map((task) => task.id), ["one", "two"]);
+    const next = await run("production_deploy", observed.state, candidate.sha);
+    assert.equal(next.next, "production_test");
+    assert.equal(next.state.productionSha, deployedSha);
+    assert.equal(next.state.productionRun?.id, "42");
+  }
+  assert.equal(forge.mergeCalls, 1, "只有外部操作执行了合并");
 });

@@ -19,7 +19,10 @@ export interface PrInfo {
   /** 合并后主分支上的提交（仅已合并时有值） */
   mergeSha: string | null;
   head?: string;
+  base?: string;
 }
+
+export type MergedRelease = PrRef & { head: string; mergeSha: string };
 
 export interface PipelineQuery { githubRepo: string; branch: string; sha: string; workflow: string; cwd: string }
 
@@ -36,6 +39,7 @@ export interface Forge {
   pipelineFailure?(opts: PipelineRunQuery): Promise<PipelineFailure>;
   retryPipeline?(opts: PipelineRunQuery): Promise<void>;
   pipeline?(opts: PipelineQuery): Promise<DeploymentRun | null>;
+  successfulDeployments?(opts: Omit<PipelineQuery, "sha">): Promise<{ sha: string; run: DeploymentRun }[]>;
   /** 确保本机有一份检出并返回其路径。有 localPath 则用它（校验 origin），否则在数据目录克隆。 */
   ensureCheckout(opts: { githubRepo: string; localPath?: string | null; dataDir: string }): Promise<string>;
   fetch(repoDir: string): Promise<void>;
@@ -46,6 +50,8 @@ export interface Forge {
   /** 合并 PR，且只合并 matchHead 这个提交（审核过的那个）。 */
   mergePr(opts: { githubRepo: string; number: number; matchHead: string; preserveHistory?: boolean; cwd: string }): Promise<{ ok: boolean; output: string }>;
   prInfo(opts: { githubRepo: string; number: number; cwd: string }): Promise<PrInfo>;
+  /** 最近已合并的 dev → main 请求，用于识别外部 squash 合并。 */
+  mergedReleases?(opts: { githubRepo: string; cwd: string }): Promise<MergedRelease[]>;
   /** 关闭 PR（驳回或取消任务时）。已合并或已关闭则什么都不做。 */
   closePr(opts: { githubRepo: string; number: number; comment: string; cwd: string }): Promise<void>;
   /** 删除远端分支（失败不抛出） */
@@ -171,9 +177,16 @@ export class GitHubForge implements Forge {
   }
 
   async prInfo(opts: { githubRepo: string; number: number; cwd: string }): Promise<PrInfo> {
-    const out = await sh("gh", ["pr", "view", String(opts.number), "--repo", opts.githubRepo, "--json", "state,mergeCommit,headRefOid"], opts.cwd);
-    const j = JSON.parse(out) as { state: PrInfo["state"]; headRefOid?: string; mergeCommit?: { oid: string } | null };
-    return { state: j.state, mergeSha: j.mergeCommit?.oid ?? null, head: j.headRefOid };
+    const out = await this.run("gh", ["pr", "view", String(opts.number), "--repo", opts.githubRepo, "--json", "state,mergeCommit,headRefOid,baseRefName"], opts.cwd);
+    const j = JSON.parse(out) as { state: PrInfo["state"]; headRefOid?: string; mergeCommit?: { oid: string } | null; baseRefName: string };
+    return { state: j.state, mergeSha: j.mergeCommit?.oid ?? null, head: j.headRefOid, base: j.baseRefName };
+  }
+
+  async mergedReleases(opts: { githubRepo: string; cwd: string }): Promise<MergedRelease[]> {
+    const out = await this.run("gh", ["pr", "list", "--repo", opts.githubRepo, "--head", "dev", "--base", "main", "--state", "merged", "--limit", "30", "--json", "number,url,headRefOid,mergeCommit,isCrossRepository"], opts.cwd);
+    const rows = JSON.parse(out) as (PrRef & { headRefOid: string; mergeCommit: { oid: string } | null; isCrossRepository: boolean })[];
+    return rows.flatMap(({ number, url, headRefOid, mergeCommit, isCrossRepository }) => !isCrossRepository && headRefOid && mergeCommit
+      ? [{ number, url, head: headRefOid, mergeSha: mergeCommit.oid }] : []);
   }
 
   async pipeline(opts: PipelineQuery): Promise<DeploymentRun | null> {
@@ -184,6 +197,16 @@ export class GitHubForge implements Forge {
     };
     const run = data.workflow_runs.find((r) => r.head_branch === opts.branch && r.head_sha === opts.sha && r.event === "push");
     return run ? { id: String(run.id), url: run.html_url, ...(run.run_attempt === undefined ? {} : { attempt: String(run.run_attempt) }), status: run.status === "completed" ? finishedRun(run.conclusion) : "pending" } : null;
+  }
+
+  async successfulDeployments(opts: Omit<PipelineQuery, "sha">): Promise<{ sha: string; run: DeploymentRun }[]> {
+    const query = new URLSearchParams({ branch: opts.branch, event: "push", status: "success", per_page: "20" });
+    const path = `repos/${opts.githubRepo}/actions/workflows/${encodeURIComponent(opts.workflow)}/runs?${query}`;
+    const data = JSON.parse(await this.run("gh", ["api", path], opts.cwd)) as {
+      workflow_runs: { id: number; html_url: string; head_sha: string; head_branch: string; event: string; conclusion: string }[];
+    };
+    return data.workflow_runs.filter((run) => run.head_branch === opts.branch && run.event === "push" && run.conclusion === "success")
+      .map((run) => ({ sha: run.head_sha, run: { id: String(run.id), url: run.html_url, status: "success" } }));
   }
 
   async pipelineFailure(opts: PipelineRunQuery): Promise<PipelineFailure> {
@@ -222,6 +245,8 @@ interface GitLabMr {
   state: "opened" | "merged" | "closed" | "locked";
   sha: string;
   merge_commit_sha: string | null;
+  squash_commit_sha?: string | null;
+  target_branch?: string;
   source_project_id?: number;
   target_project_id?: number;
 }
@@ -411,7 +436,17 @@ export class GitLabForge implements Forge {
         : mr.state === "merged"
           ? "MERGED"
           : "CLOSED";
-    return { state, mergeSha: mr.merge_commit_sha ?? null, head: mr.sha };
+    return { state, mergeSha: mr.merge_commit_sha ?? mr.squash_commit_sha ?? null, head: mr.sha, ...(mr.target_branch ? { base: mr.target_branch } : {}) };
+  }
+
+  async mergedReleases(opts: { githubRepo: string }): Promise<MergedRelease[]> {
+    const query = "state=merged&source_branch=dev&target_branch=main&order_by=updated_at&sort=desc&per_page=30";
+    const rows = await this.api<GitLabMr[]>("GET", `${this.project(opts.githubRepo)}/merge_requests?${query}`);
+    return rows.flatMap((mr) => {
+      const mergeSha = mr.merge_commit_sha ?? mr.squash_commit_sha;
+      return mr.source_project_id === mr.target_project_id && mr.sha && mergeSha
+        ? [{ number: mr.iid, url: mr.web_url, head: mr.sha, mergeSha }] : [];
+    });
   }
 
   async pipeline(opts: PipelineQuery): Promise<DeploymentRun | null> {
@@ -422,6 +457,18 @@ export class GitLabForge implements Forge {
     const run = runs.find((r) => r.ref === opts.branch && r.sha === opts.sha && r.source === "push");
     if (!run) return null;
     return { id: String(run.id), url: run.web_url, status: ["success", "failed", "canceled", "skipped"].includes(run.status) ? finishedRun(run.status) : "pending" };
+  }
+
+  async successfulDeployments(opts: Omit<PipelineQuery, "sha">): Promise<{ sha: string; run: DeploymentRun }[]> {
+    const query = new URLSearchParams({ environment: opts.branch === "dev" ? "preview" : "production", status: "success", order_by: "id", sort: "desc", per_page: "20" });
+    const rows = await this.api<{ sha: string; ref: string; status: string; deployable?: { pipeline?: { id: number; web_url: string } } }[]>(
+      "GET", `${this.project(opts.githubRepo)}/deployments?${query}`,
+    );
+    return rows.flatMap(({ sha, ref, status, deployable }) => {
+      const pipeline = deployable?.pipeline;
+      return ref === opts.branch && status === "success" && pipeline
+        ? [{ sha, run: { id: String(pipeline.id), url: pipeline.web_url, status: "success" } }] : [];
+    });
   }
 
   async pipelineFailure(opts: PipelineRunQuery): Promise<PipelineFailure> {
