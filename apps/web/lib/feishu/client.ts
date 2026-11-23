@@ -181,6 +181,18 @@ export class FeishuClient {
       nextPageToken: result.has_more ? result.page_token || null : null,
     };
   }
+  async messageMaterials(messageId: string): Promise<string> {
+    const data = await this.request<{ items?: { msg_type: string; body?: { content?: string } }[] }>(
+      "im/v1/messages/" + encodeURIComponent(messageId),
+    );
+    return (data.items ?? []).slice(0, 20).map(item => {
+      if (!item.body?.content || !["text", "post"].includes(item.msg_type)) return "";
+      try {
+        const content = JSON.parse(item.body.content) as { text?: string };
+        return typeof content.text === "string" ? content.text : item.msg_type === "post" ? item.body.content : "";
+      } catch { return ""; }
+    }).filter(Boolean).join("\n").slice(0, 6000);
+  }
   async reply(messageId: string, text: string, uuid: string, replyInThread = false): Promise<string> {
     const result = await this.request<{ message_id: string }>(
       `im/v1/messages/${encodeURIComponent(messageId)}/reply`,
@@ -212,9 +224,9 @@ export class FeishuClient {
     );
     return result.message_id;
   }
-  async sendCard(chatId: string, card: unknown, uuid: string): Promise<string> {
+  async sendCard(chatId: string, card: unknown, uuid: string, openId = false): Promise<string> {
     const result = await this.request<{ message_id: string }>(
-      "im/v1/messages?receive_id_type=chat_id",
+      "im/v1/messages?receive_id_type=" + (openId ? "open_id" : "chat_id"),
       {
         receive_id: chatId,
         msg_type: "interactive",
@@ -223,6 +235,9 @@ export class FeishuClient {
       },
     );
     return result.message_id;
+  }
+  async updateCard(messageId: string, card: unknown): Promise<void> {
+    await this.request("im/v1/messages/" + encodeURIComponent(messageId), { content: JSON.stringify(card) }, "PATCH");
   }
   async resolveWiki(token: string): Promise<WikiNode> {
     return (

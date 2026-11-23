@@ -22,7 +22,7 @@ function candidates() {
     p.dispatch_cursor,
     ${projectCompatibilitySql} AS compatibility,
     m.last_seen>=? AS online,
-    EXISTS(SELECT 1 FROM tasks busy WHERE busy.machine_id=m.id AND (
+    EXISTS(SELECT 1 FROM tasks busy WHERE busy.machine_id=m.id AND busy.paused_at IS NULL AND (
       busy.stage IN ('queued','approved','publishing','needs_you') OR
       (busy.stage='running' AND NOT EXISTS(SELECT 1 FROM task_plan_rounds r WHERE r.task_id=busy.id AND r.round=busy.round AND r.phase IN ('awaiting_review','syncing'))))) AS busy
     FROM projects p JOIN project_machines b ON b.project_id=p.id JOIN machines m ON m.id=b.machine_id

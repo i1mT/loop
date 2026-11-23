@@ -1,8 +1,14 @@
+import { hasManagerModel } from "../manager/model.ts";
+import { hasManagerTopic, managerTurn } from "../manager/conversation.ts";
+import { canAnswerQuestion, getHumanQuestion, respondToHumanQuestion } from "../../human-questions.ts";
+import { interpretQuestionReply, linkedUser, questionForMessage } from "./questions.ts";
 import type { Db } from "../../pg.ts";
 import { digest } from "../crypto.ts";
 import type { Binding } from "../bindings.ts";
 import { FeishuClient } from "../client.ts";
 import { enqueueReply, type Job } from "./store.ts";
+const CREATE_COMMAND = /^(?:请(?:帮我)?\s*)?(?:创建|新建|提交)(?:一个|一条)?(?:任务|反馈)(?:\s*[:：]|\s+|$)/;
+
 export interface MessageEvent {
   sender: {
     sender_id: { open_id?: string };
@@ -15,6 +21,8 @@ export interface MessageEvent {
     chat_type: string;
     message_type: string;
     content: string;
+    parent_id?: string;
+    root_id?: string;
     mentions?: { key: string; id: { open_id?: string } }[];
   };
 }
@@ -36,7 +44,10 @@ export async function processMessage(
   const { message, sender } = event,
     openId = sender.sender_id?.open_id;
   if (sender.sender_type !== "user" || !openId) return;
-  if (message.chat_type === "group" && !message.mentions?.length) return;
+  const questionId = await questionForMessage(db, binding.id,
+    [message.parent_id, message.root_id].filter((id): id is string => !!id));
+  if (message.chat_type === "group" && !message.mentions?.length && !questionId &&
+      !(message.root_id && await hasManagerTopic(db, binding.id, message.chat_id, message.root_id))) return;
   let content: Record<string, unknown>;
   try {
     content = JSON.parse(message.content);
@@ -74,12 +85,7 @@ export async function processMessage(
     );
     return;
   }
-  const identity = await db
-    .prepare(
-      `SELECT i.user_id FROM feishu_identities i JOIN "user" u ON u.id=i.user_id WHERE i.binding_id=? AND i.open_id=? AND (u.role='super' OR EXISTS(SELECT 1 FROM space_members m WHERE m.user_id=i.user_id AND m.space_id=?))`,
-    )
-    .bind(binding.id, openId, binding.space_id)
-    .first<{ user_id: string }>();
+  const identity = await linkedUser(db, binding, openId);
   if (!identity) {
     await reply("请先登录 Loop，在当前空间的“飞书”设置中关联账号。");
     return;
@@ -97,6 +103,22 @@ export async function processMessage(
     await reply("这个群尚未接入项目，请联系空间管理员在飞书设置中配置。");
     return;
   }
+  if (questionId && text) {
+    const question = await getHumanQuestion(db, questionId);
+    if (!question || (route && route.project_id !== question.projectId) || !await canAnswerQuestion(db, question, identity.user_id, binding.space_id)) {
+      await reply("你没有处理这道题的权限。");
+      return;
+    }
+    const result = await respondToHumanQuestion(db, question, identity.user_id, binding.space_id,
+      interpretQuestionReply(question, text), job.id);
+    await reply(result.ok ? (result.resolved ? "已记录决定，等待原会话接续。" : "追问已交给原智能体，这道题仍等你决定。") : result.error);
+    return;
+  }
+  const askManager = async (input: string, material?: string) => managerTurn({
+    db, binding, job, origin, text: input, material, userId: identity.user_id,
+    projectId: route?.project_id ?? null, group: message.chat_type === "group", chatId: message.chat_id,
+    messageId: message.message_id, parentId: message.parent_id, rootId: message.root_id,
+  });
   const projects = (
     await db
       .prepare(
@@ -111,7 +133,7 @@ export async function processMessage(
   }
   if (/^(帮助|help|菜单)$/i.test(text)) {
     await reply(
-      "发送“创建任务：需求内容”即可创建任务，也可以发送“项目名称：创建任务：需求内容”。项目不明确时，我会请你选择。",
+      "可以问我「工作进度」「列出待审核」或「我的待处理」。有明确的需求也可以说「创建任务：需求内容」。",
     );
     return;
   }
@@ -144,7 +166,14 @@ export async function processMessage(
     await getEnv().FILES.put(file, image.bytes, {
       httpMetadata: { contentType: image.type },
     });
-    body = `创建任务：处理图片反馈\n\n![用户图片](${origin}/api/files/${file})`;
+    const material = `![用户图片](${origin}/api/files/${file})`;
+    if (hasManagerModel()) { await askManager("发来了一张截图", material); return; }
+    body = "创建任务：处理图片反馈\n\n" + material;
+  } else if (message.message_type === "merge_forward" || message.message_type === "post") {
+    const material = await client.messageMaterials(message.message_id);
+    if (!material) { await reply("我没有读到转发内容。可以把关键段落发给我。"); return; }
+    await askManager("发来了一段讨论，先帮我看一下", material);
+    return;
   } else if (message.message_type !== "text") {
     await reply(
       "目前支持文字和图片。请把文件中的需求整理为文字后发送，避免遗漏内容。",
@@ -166,15 +195,19 @@ export async function processMessage(
     const explicit = projects.filter(
       (p) => text.startsWith(`${p.name}：`) || text.startsWith(`${p.name}:`),
     );
-    if (explicit.length === 1) {
+    if (explicit.length === 1 && (!route || route.project_id === explicit[0].id)) {
       projectId = explicit[0].id;
       body = text.slice(explicit[0].name.length + 1).trim();
     }
     if (
       message.message_type === "text" &&
-      !/(?:创建|新建|提交)(?:一个|一条)?(?:任务|反馈)/.test(body)
+      !CREATE_COMMAND.test(body)
     ) {
-      await reply("如果需要执行这项需求，请发送“创建任务：需求内容”。");
+      if (text) {
+        let material: string | undefined;
+        if (hasManagerModel() && message.parent_id) material = await client.messageMaterials(message.parent_id).catch(() => "");
+        await askManager(text, material);
+      }
       return;
     }
   }
@@ -192,10 +225,7 @@ export async function processMessage(
     return;
   }
   const taskBody = body
-    .replace(
-      /^.*?(?:创建|新建|提交)(?:一个|一条)?(?:任务|反馈)\s*[:：]?\s*/,
-      "",
-    )
+    .replace(CREATE_COMMAND, "")
     .trim();
   if (!taskBody) {
     await reply("请在“创建任务”后面填写具体需求。");
@@ -204,6 +234,7 @@ export async function processMessage(
   const { submitFeedback } = await import("../../batch.ts");
   const result = await submitFeedback({
     projectId,
+    actorId: identity.user_id,
     title: taskBody.split("\n")[0].slice(0, 200),
     body: taskBody,
     source: "feishu",

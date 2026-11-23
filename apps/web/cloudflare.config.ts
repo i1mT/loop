@@ -38,6 +38,13 @@ export default defineConfig({
       TYPESAFE_API_KEY: bindings.secret(),
       // 空间飞书凭证的 AES-GCM 主密钥（32 字节 base64），与应用凭证分开保存
       FEISHU_ENCRYPTION_KEY: bindings.secret(),
+      ...(process.env.LOOP_MANAGER_BASE_URL && process.env.LOOP_MANAGER_MODEL ? {
+        LOOP_MANAGER_BASE_URL: bindings.text(process.env.LOOP_MANAGER_BASE_URL),
+        LOOP_MANAGER_MODEL: bindings.text(process.env.LOOP_MANAGER_MODEL),
+        LOOP_MANAGER_API_KEY: bindings.secret(),
+      } : {}),
+      ...(process.env.LOOP_MANAGER_WORKERS_AI !== "0" ? { LOOP_MANAGER_AI: bindings.ai() } : {}),
+      LOOP_FEISHU_FOCUS: bindings.text(process.env.LOOP_FEISHU_FOCUS ?? "1"),
     },
   }),
 });

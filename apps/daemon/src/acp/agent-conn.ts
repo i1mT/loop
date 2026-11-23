@@ -113,8 +113,8 @@ export class AgentConn {
     return { code: this.exitCode, signal: this.exitSignal };
   }
 
-  async newSession(cwd: string, mode?: string): Promise<{ sessionId: string; configOptions?: unknown[] }> {
-    const res = await this.cx.request("session/new", { cwd, mcpServers: [] });
+  async newSession(cwd: string, mode?: string, mcpServers: SessionMcpServers = []): Promise<{ sessionId: string; configOptions?: unknown[] }> {
+    const res = await this.cx.request("session/new", { cwd, mcpServers });
     if (mode) await this.cx.request("session/set_mode", { sessionId: res.sessionId, modeId: mode }).catch(() => undefined);
     return { sessionId: res.sessionId, configOptions: (res as { configOptions?: unknown[] }).configOptions };
   }

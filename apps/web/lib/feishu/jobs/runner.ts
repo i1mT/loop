@@ -1,3 +1,7 @@
+import { scanDailySummaries } from "../manager/preferences.ts";
+import { managerTurn } from "../manager/conversation.ts";
+import { scanQuestionFollowups, scanReleaseWatches } from "../manager/followup.ts";
+import { cardForUpdate, linkedUser, processQuestionAction, scanQuestionCards, type QuestionAction } from "./questions.ts";
 import { sendNotification, ThreadBusy, type OutgoingMessage } from "./threads.ts";
 import type { Db } from "../../pg.ts";
 import { getBindingById, getBindingSecrets } from "../bindings.ts";
@@ -12,6 +16,10 @@ export async function processFeishuJobs(
   limit = 20,
   fetchImpl?: typeof fetch,
 ): Promise<{ processed: number; failed: number; events: number }> {
+  await scanQuestionCards(db, origin);
+  await scanQuestionFollowups(db);
+  await scanReleaseWatches(db, origin);
+  await scanDailySummaries(db);
   const events = await scanStageEvents(db, origin);
   let processed = 0,
     failed = 0;
@@ -34,7 +42,31 @@ export async function processFeishuJobs(
           client,
           origin,
         );
-      else {
+      else if (job.kind === "question-action") {
+        const event = JSON.parse(job.payload) as QuestionAction;
+        const index = event.action?.value?.reviewIndex;
+        const openId = event.operator?.open_id;
+        const chatId = event.context?.open_chat_id;
+        const messageId = event.context?.open_message_id;
+        if (typeof index === "string" && /^\d{1,2}$/.test(index) && openId && chatId && messageId) {
+          const user = await linkedUser(db, binding, openId);
+          const route = await db.prepare("SELECT project_id,enabled FROM feishu_chat_routes WHERE binding_id=? AND chat_id=?")
+            .bind(binding.id, chatId).first<{ project_id: string; enabled: number }>();
+          const matches = await db.prepare("SELECT payload FROM feishu_jobs WHERE binding_id=? AND remote_message_id=? AND kind='reply' LIMIT 1")
+            .bind(binding.id, messageId).first<{ payload: string }>();
+          const group = matches ? !!(JSON.parse(matches.payload) as OutgoingMessage).replyInThread : false;
+          if (user && matches && (!group || route?.enabled)) await managerTurn({
+            db, binding, job, origin, group, chatId, messageId, parentId: messageId,
+            projectId: route?.project_id ?? null, userId: user.user_id, text: "批准 " + index,
+          });
+        } else {
+          await processQuestionAction(db, binding, event, job.id);
+        }
+      } else if (job.kind === "question-update") {
+        const payload = JSON.parse(job.payload) as { messageId: string; questionId: string };
+        const card = await cardForUpdate(db, payload.questionId, origin);
+        if (card) await client.updateCard(payload.messageId, card);
+      } else {
         const payload = JSON.parse(job.payload) as OutgoingMessage;
         if (payload.taskId) {
           const task = await db

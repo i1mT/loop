@@ -235,6 +235,38 @@ export const MIGRATIONS: string[][] = [
       next_at BIGINT NOT NULL DEFAULT 0, PRIMARY KEY(task_id,round))`,
   ],
   [`ALTER TABLE machines ADD COLUMN IF NOT EXISTS capabilities JSONB`],
+  [
+    `ALTER TABLE inbox ADD COLUMN IF NOT EXISTS dedupe_key TEXT`,
+    `CREATE UNIQUE INDEX IF NOT EXISTS idx_inbox_dedupe_key ON inbox(dedupe_key) WHERE dedupe_key IS NOT NULL`,
+    `CREATE TABLE IF NOT EXISTS human_questions (
+      id TEXT PRIMARY KEY, task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+      session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE, round INTEGER NOT NULL,
+      payload TEXT NOT NULL, created_at BIGINT NOT NULL, answer TEXT, accepted_by TEXT,
+      reply_inbox_id BIGINT REFERENCES inbox(id) ON DELETE SET NULL)`,
+    `CREATE INDEX IF NOT EXISTS human_questions_pending ON human_questions(task_id,round,created_at) WHERE answer IS NULL`,
+    `CREATE INDEX IF NOT EXISTS session_question_followups ON session_events(session_id,seq) WHERE kind='question_followup'`,
+    `CREATE INDEX IF NOT EXISTS feishu_jobs_message_id ON feishu_jobs(binding_id,remote_message_id) WHERE remote_message_id IS NOT NULL`,
+    `ALTER TABLE tasks ADD COLUMN IF NOT EXISTS paused_at BIGINT`,
+    `CREATE TABLE IF NOT EXISTS task_dependencies (task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+      predecessor_id TEXT NOT NULL REFERENCES tasks(id), predecessor_round INTEGER NOT NULL,
+      PRIMARY KEY(task_id,predecessor_id,predecessor_round))`,
+    `CREATE TABLE IF NOT EXISTS feishu_manager_turns (
+      id TEXT PRIMARY KEY REFERENCES feishu_jobs(id) ON DELETE CASCADE,
+      binding_id TEXT NOT NULL REFERENCES space_feishu_bindings(id) ON DELETE CASCADE,
+      chat_id TEXT NOT NULL, topic_id TEXT NOT NULL, user_id TEXT NOT NULL,
+      message TEXT NOT NULL, reply TEXT, review JSONB, command JSONB, card JSONB, created_at BIGINT NOT NULL)`,
+    `CREATE INDEX IF NOT EXISTS feishu_manager_topic ON feishu_manager_turns(binding_id,chat_id,topic_id,created_at DESC)`,
+    `CREATE TABLE IF NOT EXISTS feishu_manager_preferences (
+      binding_id TEXT NOT NULL REFERENCES space_feishu_bindings(id) ON DELETE CASCADE,
+      user_id TEXT NOT NULL, project_key TEXT NOT NULL, mode TEXT NOT NULL, chat_id TEXT NOT NULL,
+      message_id TEXT NOT NULL, at_hour INTEGER NOT NULL DEFAULT 18, last_summary TEXT,
+      PRIMARY KEY(binding_id,user_id,project_key))`,
+    `CREATE TABLE IF NOT EXISTS feishu_release_watches (
+      binding_id TEXT NOT NULL REFERENCES space_feishu_bindings(id) ON DELETE CASCADE,
+      task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE, round INTEGER NOT NULL, user_id TEXT NOT NULL,
+      chat_id TEXT NOT NULL, message_id TEXT NOT NULL, in_thread BOOLEAN NOT NULL,
+      fulfilled_at BIGINT, PRIMARY KEY(binding_id,task_id,round,user_id))`,
+  ],
 ];
 
 

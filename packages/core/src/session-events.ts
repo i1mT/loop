@@ -12,6 +12,7 @@ export const SessionEventKind = z.enum([
   "usage", // 用量与费用（费用可能缺失）
   "permission_request", // 需要用户批准的操作
   "permission_resolved", // 批准或拒绝的结果
+  "question_followup", // 原智能体对追问的答复
   "needs_you", // 结构化的人工介入请求
   "stop", // 一轮 prompt 结束，附 stopReason
   "error", // 适配器或智能体错误
@@ -61,6 +62,7 @@ export const SessionEvent = z.discriminatedUnion("kind", [
     }),
   }),
   Base.extend({ kind: z.literal("permission_resolved"), payload: z.object({ requestId: z.string(), optionId: z.string(), decidedBy: z.enum(["policy", "human"]) }) }),
+  Base.extend({ kind: z.literal("question_followup"), payload: z.object({ inboxId: z.number().int().positive(), round: z.number().int().positive(), text: z.string().max(6000) }) }),
   Base.extend({ kind: z.literal("needs_you"), payload: NeedsYouRequestShape() }),
   Base.extend({ kind: z.literal("stop"), payload: z.object({ stopReason: z.enum(["end_turn", "max_tokens", "max_turn_requests", "refusal", "cancelled", "unknown"]) }) }),
   Base.extend({ kind: z.literal("error"), payload: z.object({ message: z.string(), fatal: z.boolean() }) }),
@@ -76,6 +78,7 @@ export function NeedsYouRequestShape() {
     reason: z.string().min(1),
     question: z.string().min(1),
     suggestion: z.string().optional(),
+    business: z.object({ id: z.string().uuid(), round: z.number().int().positive(), evidence: z.string().min(1).max(4000) }).optional(),
     options: z
       .array(z.object({ id: z.string().min(1), label: z.string().min(1), consequence: z.string().optional() }))
       .min(1)

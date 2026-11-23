@@ -70,6 +70,12 @@ async function handleCallback(
     }
     stage("filter");
     if (!binding.enabled) return json({ ok: true });
+    if (event.header?.event_type === "card.action.trigger") {
+      if (!binding.tenant_verified_at || binding.tenant_key !== event.header.tenant_key || event.header.app_id !== binding.app_id || !event.header.event_id)
+        return fail(403, "应用或企业不匹配");
+      await enqueue(db, id, "question-action", "card-action:" + id + ":" + event.header.event_id, event.event);
+      return json({ toast: { type: "info", content: "正在处理你的选择" } });
+    }
     if (event.header?.event_type !== "im.message.receive_v1")
       return json({ ok: true });
     const message = event.event as unknown as MessageEvent;

@@ -351,3 +351,29 @@ test("技术方案执行中断保留恢复状态，恢复后的完成轮次清�
   await d.waitFor(id, ["idle"]);
   assert.equal(d.store.getMeta(id)?.planContinuation?.status, "completed");
 });
+
+test("业务提问只登记一次，原会话恢复后可追问和回答", async () => {
+  const dir = tempDir("loop-question-");
+  const original = newDaemon(dir);
+  const sid = await original.start({ taskId: "export", agent: "fake", repo: makeRepo(),
+    prompt: "business-question", humanQuestions: true, round: 2 });
+  await original.waitFor(sid);
+  const questions = original.store.read(sid).filter(e => e.kind === "needs_you");
+  assert.equal(questions.length, 1);
+  assert.equal(questions[0].payload.business?.round, 2);
+  const q = questions[0].payload.business!.id;
+  const externalId = original.store.getMeta(sid)?.externalId;
+  await original.close();
+  const restored = newDaemon(dir);
+  await restored.resume(sid);
+  assert.equal(restored.store.getMeta(sid)?.externalId, externalId);
+  assert.equal(restored.replyToQuestion(sid, 1, q, "影响哪些客户？", false), false);
+  assert.equal((await restored.waitFor(sid)).state, "needs_you");
+  assert.equal(restored.replyToQuestion(sid, 1, q, "影响哪些客户？", false), true);
+  assert.equal(restored.replyToQuestion(sid, 2, q, "保留，对新版客户开放。", true), false);
+  assert.equal((await restored.waitFor(sid)).state, "idle");
+  assert.equal(restored.replyToQuestion(sid, 2, q, "保留，对新版客户开放。", true), true);
+  restored.reply(sid, "business-question");
+  assert.equal((await restored.waitFor(sid)).state, "needs_you");
+  assert.equal(restored.store.read(sid).filter(e => e.kind === "needs_you").length, 2);
+});

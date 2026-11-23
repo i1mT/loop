@@ -26,6 +26,7 @@ export interface TaskItem {
   /** PR 合并提交；有值说明代码已经进主分支，恢复时应重试发布而不是重建 PR */
   merge_sha?: string | null;
   merged_at?: number | null;
+  paused_at?: number | null;
   archived_at: number | null;
   created_at: number;
   updated_at: number;

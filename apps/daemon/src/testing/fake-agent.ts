@@ -58,6 +58,24 @@ async function ask(client: Client, sessionId: string, toolCall: Record<string, u
 async function runPrompt(sessionId: string, text: string, client: Client): Promise<{ stopReason: acp.StopReason }> {
   const cwd = cwds.get(sessionId) ?? process.cwd();
 
+  if (text.startsWith("business-question")) {
+    const server = servers.get(sessionId)?.find((entry) => entry.name === "loop-human");
+    if (!server || !("command" in server)) throw new Error("缺少业务提问工具");
+    const mcp = new McpClient({ name: "fake-agent", version: "1.0.0" });
+    try {
+      await mcp.connect(new StdioClientTransport({ command: server.command, args: server.args }));
+      for (let retry = 0; retry < 2; retry++) {
+        const response = await mcp.callTool({ name: "ask_human", arguments: {
+          question: "是否保留旧导出格式？", evidence: "旧版用固定列序号读取。",
+          options: [{ id: "keep", label: "保留" }, { id: "replace", label: "替换" }],
+        } });
+        if (response.isError) throw new Error(JSON.stringify(response.content));
+      }
+    } finally {
+      await mcp.close();
+    }
+    return { stopReason: "end_turn" };
+  }
   if (process.env.FAKE_DELIVERY === "1") {
     if (text.includes("本轮要求：先形成技术方案")) {
       const plan = ["背景", "目标", "技术实现", "改动点", "验证方式", "风险与回滚"]
@@ -189,6 +207,7 @@ const app = acp
   .onRequest("session/new", async ({ params }) => {
     const sessionId = randomUUID();
     cwds.set(sessionId, params.cwd);
+    servers.set(sessionId, params.mcpServers);
     return { sessionId };
   })
   .onRequest("session/set_mode", async () => ({}))

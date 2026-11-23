@@ -1,6 +1,6 @@
 "use client";
 import { Menu, MenuItem, MenuPopup, MenuSeparator, MenuTrigger } from "@/components/coss/overlays/menu";
-import { Archive, ArchiveRestore, MoreHorizontal, Pencil, RotateCcw, XCircle } from "lucide-react";
+import { Pause, Play, Archive, ArchiveRestore, MoreHorizontal, Pencil, RotateCcw, XCircle } from "lucide-react";
 import { useRouter } from "next/navigation";
 import { useState, type ReactNode } from "react";
 import { Button } from "@/components/ui/button.tsx";
@@ -8,7 +8,7 @@ import { Dialog } from "@/components/ui/dialog.tsx";
 import { Field, Input, Textarea } from "@/components/ui/field.tsx";
 import { useToast } from "@/components/ui/toast.tsx";
 import { ApiError, apiPatch, apiPost, mutate } from "@/lib/client-api.ts";
-import { canArchive, canEditBody as editableBody, canRestart } from "@/lib/status.ts";
+import { canArchive, canPause, canEditBody as editableBody, canRestart } from "@/lib/status.ts";
 import type { TaskItem } from "@/lib/types.ts";
 
 
@@ -19,11 +19,11 @@ export function TaskActions({ task, reload, onCancel }: { task: TaskItem; reload
   const [editing, setEditing] = useState(false);
   const [title, setTitle] = useState(task.title);
   const [body, setBody] = useState(task.body);
-  const [busy, setBusy] = useState<null | "save" | "archive" | "restart">(null);
+  const [busy, setBusy] = useState<null | "save" | "archive" | "restart" | "pause">(null);
   const archived = !!task.archived_at;
   const canEditBody = editableBody(task.stage);
 
-  async function run<T>(kind: "save" | "archive" | "restart", fn: () => Promise<T>, ok: (r: T) => void) {
+  async function run<T>(kind: "save" | "archive" | "restart" | "pause", fn: () => Promise<T>, ok: (r: T) => void) {
     setBusy(kind);
     try {
       ok(await fn());
@@ -71,6 +71,12 @@ export function TaskActions({ task, reload, onCancel }: { task: TaskItem; reload
                 重新开始（新建副本）
               </Item>
             )}
+            {!archived && canPause(task.stage) && <Item
+              icon={task.paused_at ? <Play className="size-4" /> : <Pause className="size-4" />}
+              onSelect={() => void run("pause", () => apiPost(`/api/tasks/${task.id}/pause`, { paused: !task.paused_at }), () => {
+                toast("ok", task.paused_at ? "已解除暂停" : "已暂停"); reload();
+              })}
+            >{task.paused_at ? "解除暂停" : "暂停"}</Item>}
             {onCancel && !archived && <>
               <MenuSeparator />
               <Item icon={<XCircle className="size-4" aria-hidden />} onSelect={onCancel} danger>取消任务</Item>

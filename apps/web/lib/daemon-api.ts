@@ -1,3 +1,4 @@
+import { saveHumanQuestion } from "./human-questions.ts";
 import { stageChange, notificationContext } from "./feishu/jobs/context.ts";
 // 守护进程协议的服务端实现（见 docs/contracts/daemon-protocol.md）。
 import { parseSessionEvent } from "@loop/core";
@@ -64,7 +65,7 @@ export async function claim(
   const mine = await db
     .prepare(
       `SELECT t.* , l.id AS lease_id FROM leases l JOIN tasks t ON t.id = l.task_id
-       WHERE l.daemon_id=? AND l.released=0 AND l.expires_at>? AND t.stage NOT IN ('published', 'rejected', 'failed', 'cancelled')${holding.length ? ` AND t.id NOT IN (${holding.map(() => "?").join(",")})` : ""}
+       WHERE l.daemon_id=? AND t.paused_at IS NULL AND l.released=0 AND l.expires_at>? AND t.stage NOT IN ('published', 'rejected', 'failed', 'cancelled')${holding.length ? ` AND t.id NOT IN (${holding.map(() => "?").join(",")})` : ""}
        ${supported}
        ORDER BY l.expires_at DESC LIMIT 1`,
     )
@@ -77,7 +78,11 @@ export async function claim(
     const q = await db
       .prepare(
         `SELECT t.* FROM tasks t
-         WHERE t.machine_id = ?
+         WHERE t.machine_id = ? AND t.paused_at IS NULL
+           AND NOT EXISTS (SELECT 1 FROM task_dependencies d JOIN tasks earlier ON earlier.id=d.predecessor_id
+             WHERE d.task_id=t.id AND NOT (earlier.round=d.predecessor_round AND earlier.stage='published' OR
+               earlier.round>d.predecessor_round AND (EXISTS(SELECT 1 FROM task_delivery p WHERE p.task_id=earlier.id AND p.round=d.predecessor_round AND p.state->>'productionPassed'='true')
+               OR EXISTS(SELECT 1 FROM feishu_stage_events e WHERE e.task_id=earlier.id AND e.round=d.predecessor_round AND e.stage='published'))))
            AND (t.stage IN ('queued', 'approved')
              OR (t.stage='preview_deploy' AND EXISTS (SELECT 1 FROM leases l WHERE l.task_id=t.id AND l.daemon_id=t.machine_id AND l.released=0 AND l.expires_at>${t}))
              OR (t.stage IN ('needs_you','plan_approved','plan_reviewing')
@@ -303,6 +308,7 @@ export async function transitionTo(
 ): Promise<{ stage: Stage; rejected: boolean }> {
   const task = await getTask(taskId);
   if (!task) return { stage: "failed", rejected: true };
+  if (task.paused_at) return { stage: task.stage, rejected: false };
   const db = await getDb();
   if (state === "idle" && await db.prepare(
     `SELECT 1 FROM inbox WHERE task_id=? AND kind='message' AND delivered_at IS NULL LIMIT 1`,
@@ -347,9 +353,11 @@ export async function decidePlan(
   decision: "approve" | "reject",
   reason: string,
   revision?: number,
+  expectedRound?: number,
 ): Promise<{ ok: boolean; error?: string }> {
   const task = await getTask(taskId);
   if (!task) return { ok: false, error: "任务不存在" };
+  if (expectedRound != null && task.round !== expectedRound) return { ok: false, error: "方案轮次已变化" };
   if (task.stage !== "plan_reviewing")
     return {
       ok: false,
@@ -365,7 +373,7 @@ export async function decidePlan(
   if (technicalPlan) {
     if (revision === undefined || revision !== technicalPlan.revision)
       return { ok: false, error: "方案版本发生变化，请刷新后重新审核" };
-    if (!(await approveTechnicalPlan(db, taskId, revision, reason)))
+    if (!(await approveTechnicalPlan(db, taskId, revision, reason, expectedRound)))
       return { ok: false, error: "方案尚未保存完成或审核状态已经变化" };
     await notify(taskId, "plan_approved", "方案已批准，开始实现");
     return { ok: true };
@@ -468,6 +476,9 @@ export async function ingestEvents(
     for (const r of rows) inserted.add(Number(r.seq));
   }
   for (const ev of events) {
+    if (ev.kind === "needs_you" && ev.payload.business) {
+      await saveHumanQuestion(db, lease.task_id, sessionId, leaseId, daemonId, ev.payload);
+    }
     if (ev.kind !== "status" || !inserted.has(ev.seq)) continue;
     const state = (ev.payload as { state: SessionState }).state;
     await db
@@ -583,6 +594,7 @@ export async function approveTask(
   taskId: string,
   by: "admin" | "auto",
   reason = "",
+  expected?: { round: number; head: string },
 ): Promise<{ ok: boolean; error?: string }> {
   const task = await getTask(taskId);
   if (!task) return { ok: false, error: "任务不存在" };
@@ -592,6 +604,8 @@ export async function approveTask(
       error: `当前阶段是 ${STAGE_LABEL[task.stage] ?? task.stage}，不能批准`,
     };
   if (!task.head_sha) return { ok: false, error: "还没有可审核的提交" };
+  if (expected && (task.round !== expected.round || task.head_sha !== expected.head))
+    return { ok: false, error: "审核对象已变化，请查看新提交" };
   const db = await getDb();
   const approved = await stageChange(db, db.prepare(
     `UPDATE tasks SET approved_sha=?, stage='approved', updated_at=?
@@ -877,7 +891,7 @@ export async function undeliveredInbox(
 > {
   const db = await getDb();
   const task = await db.prepare(
-    `SELECT t.id,t.stage FROM sessions s JOIN tasks t ON t.id=s.task_id WHERE s.id=?`,
+    `SELECT t.id,t.stage FROM sessions s JOIN tasks t ON t.id=s.task_id WHERE s.id=? AND t.paused_at IS NULL`,
   ).bind(sessionId).first<{ id: string; stage: Stage }>();
   if (!task) return [];
   const publishing = task.stage === "publishing";
@@ -886,9 +900,11 @@ export async function undeliveredInbox(
     await db
       .prepare(
         `SELECT id, kind, body, request_id AS "requestId", option_id AS "optionId" FROM inbox
-         WHERE (session_id=? OR task_id=?) AND delivered_at IS NULL AND after_publish=0 AND id>? ORDER BY id ASC`,
+         WHERE (session_id=? OR task_id=?) AND delivered_at IS NULL AND after_publish=0 AND id>?
+          AND (dedupe_key IS NULL OR request_id IS NULL OR EXISTS (SELECT 1 FROM human_questions q JOIN tasks t ON t.id=q.task_id
+            WHERE q.id=inbox.request_id AND q.session_id=? AND t.round=q.round)) ORDER BY id ASC`,
       )
-      .bind(sessionId, !publishing ? task.id : null, after)
+      .bind(sessionId, !publishing ? task.id : null, after, sessionId)
       .all<{
         id: number;
         kind: string;

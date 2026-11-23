@@ -38,7 +38,7 @@ export async function enqueueReply(
   chatId: string,
   text: string,
   key: string,
-  context?: { taskId?: string; round?: number; card?: unknown; replyInThread?: boolean },
+  context?: { taskId?: string; round?: number; card?: unknown; questionIds?: string[]; questionId?: string; replyInThread?: boolean },
 ): Promise<void> {
   return enqueue(db, bindingId, "reply", key, {
     messageId,

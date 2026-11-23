@@ -27,6 +27,7 @@ export interface SessionResponse {
   leaseActive?: boolean;
   events: Ev[];
   pending: Pending[];
+  questions?: import("./human-questions.ts").HumanQuestion[];
   review: { releaseReview: boolean; planReview: boolean; headSha: string | null; approvedSha: string | null; error: string | null } | null;
   notifications: { id: number; kind: string; body: string; createdAt: number }[];
   /** 最新一页之前是否还有更早的事件 */
@@ -98,6 +99,7 @@ export function fold(events: Ev[]): { items: Item[]; lastUsage: Item | null } {
         break;
       }
       case "needs_you": {
+        if (p.business) break;
         const requestId = findRequestFor(events, e.seq);
         const isAnswered = requestId ? resolvedRequests.has(requestId) : false;
         if (isAnswered) answered.add(String(e.seq));

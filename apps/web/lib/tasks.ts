@@ -50,6 +50,7 @@ export interface TaskRow {
   round: number;
   /** 归档时间；非空表示已归档（默认列表不显示） */
   archived_at: number | null;
+  paused_at?: number | null;
   created_at: number;
   updated_at: number;
 }
@@ -308,6 +309,8 @@ export interface NewTaskInput {
   sourceRef?: Record<string, unknown>;
   /** 浏览器操作的真实用户；已授权的项目 SDK/API 不传此项。 */
   actorId?: string | null;
+  /** 由经理按目标拆分工作时，等待指定轮次的前置任务发布。 */
+  dependencies?: { taskId: string; round: number }[];
 }
 
 /** 项目能否接收新任务（手动、SDK、API、合并都走这里）。返回已确认可用的项目 */
@@ -383,7 +386,11 @@ export async function createTask(
     db.prepare(`INSERT INTO task_delivery(task_id,round,repo)
       SELECT t.id,t.round,p.github_repo FROM tasks t JOIN projects p ON p.id=t.project_id
       WHERE t.id=? AND p.delivery_settings IS NOT NULL`).bind(row.id),
-    taskPlanInitialization(db,row.id,row.project_id,1),...(options.statements??[]),
+    taskPlanInitialization(db,row.id,row.project_id,1),
+    ...(input.dependencies ?? []).map(dependency => db.prepare(`INSERT INTO task_dependencies(task_id,predecessor_id,predecessor_round)
+      SELECT ?,t.id,? FROM tasks t JOIN projects p ON p.id=t.project_id WHERE t.id=? AND p.space_id=?
+      ON CONFLICT DO NOTHING`).bind(row.id, dependency.round, dependency.taskId, project.space_id)),
+    ...(options.statements??[]),
   ]);}catch(error){
     if((error as {code?:string}).code==='22012')throw new Error("没有机器使用权限，或绑定机器没有安装所选智能体");
     throw error;

@@ -1,3 +1,4 @@
+import { taskHumanQuestions } from "@/lib/human-questions.ts";
 import { requestUserId } from "@/lib/machine-access/request.ts";
 import { fail, json, requireRole } from "@/lib/http.ts";
 import { taskDaemonUpdate } from "@/lib/daemon-compatibility.ts";
@@ -77,5 +78,6 @@ export async function GET(req: Request, { params }: { params: Promise<{ id: stri
         .first());
     }
   }
-  return json({ ok: true, task, project: projectSummary, delivery, daemonUpdate, stage: task.stage, leaseActive, session, events, pending, review, notifications, hasMore });
+  const questions = await taskHumanQuestions(db, id, task.round);
+  return json({ ok: true, task, project: projectSummary, delivery, daemonUpdate, stage: task.stage, leaseActive, session, events, pending, questions, review, notifications, hasMore });
 }

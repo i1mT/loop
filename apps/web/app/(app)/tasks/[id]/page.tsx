@@ -6,5 +6,5 @@ import { useTaskCtx } from "@/components/task/task-context.tsx";
 export default function TaskChat() {
   const { data, progress, reload, hasMore, loadingOlder, loadOlder } = useTaskCtx();
   const { task } = data;
-  return <Conversation key={task.id} task={task} events={data.events} pending={data.pending} activity={progress.activity} reload={reload} hasMore={hasMore} loadingOlder={loadingOlder} loadOlder={loadOlder} />;
+  return <Conversation key={task.id} task={task} events={data.events} questions={data.questions} pending={data.pending} activity={progress.activity} reload={reload} hasMore={hasMore} loadingOlder={loadingOlder} loadOlder={loadOlder} />;
 }

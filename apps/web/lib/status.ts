@@ -269,3 +269,7 @@ export const PLAN_PHASE_LABEL: Record<string, string> = {
   analyzing: "正在分析方案", syncing: "正在保存方案", awaiting_review: "等待方案审核",
   implementing: "正在实现", completed: "已经完成", failed: "需要处理",
 };
+
+export function canPause(stage: Stage) {
+  return stage === "queued" || stage === "running" || stage === "needs_you";
+}

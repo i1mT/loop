@@ -63,6 +63,7 @@ test(
             )
             .bind(spaces[i], user, Date.now()),
         ]);
+        await db.prepare("INSERT INTO space_machines(space_id,machine_id,created_at,shared) VALUES(?,?,0,1)").bind(spaces[i],prefix+"-machine").run();
         await db.prepare(`INSERT INTO project_machines(project_id,machine_id,position) VALUES(?,?,0)`).bind(projects[i],prefix+"-machine").run();
         await saveBatchSettings(
           db,

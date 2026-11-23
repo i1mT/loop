@@ -1,3 +1,4 @@
+import { rawEnv } from "#loop-runtime-env";
 import type { Db } from "../../pg.ts";
 import { enqueue, enqueueReply } from "./store.ts";
 
@@ -7,6 +8,7 @@ interface NotificationTask {
   round: number;
   projectName: string;
   spaceId: string;
+  projectId: string;
   prUrl: string | null;
   error: string | null;
   documentUrl: string | null;
@@ -249,7 +251,7 @@ async function loadTask(
 ): Promise<NotificationTask | null> {
   return db
     .prepare(
-      `SELECT t.id,t.title,t.round,t.error,t.pr_url AS "prUrl",p.name AS "projectName",p.space_id AS "spaceId",
+      `SELECT t.id,t.title,t.round,t.error,t.pr_url AS "prUrl",p.name AS "projectName",p.space_id AS "spaceId",p.id AS "projectId",
       (SELECT r.document_url FROM task_plan_rounds r WHERE r.task_id=t.id AND r.round=t.round) AS "documentUrl"
     FROM tasks t JOIN projects p ON p.id=t.project_id WHERE t.id=?`,
     )
@@ -299,13 +301,22 @@ async function deliver(
   card: unknown,
   text: string,
   snapshot?: { bindingId: string; notificationChatId: string | null },
+  routine = false,
 ): Promise<boolean> {
   // 合并任务需要等待每条飞书反馈登记来源，避免只向先登记的部分消息发送进度。
   const pending=await db.prepare(`SELECT f.id FROM feedbacks f WHERE f.task_id=? AND f.source='feishu'
     AND NOT EXISTS(SELECT 1 FROM feedback_subscriptions s WHERE s.feedback_id=f.id) LIMIT 1`).bind(taskId).first();
   if(pending)return false;
   const list = await recipients(db, taskId, task.spaceId, snapshot);
-  for (const r of list)
+  for (const r of list) {
+    if (routine && r.chat_type === "p2p") {
+      const pref = await db.prepare(`SELECT m.mode FROM feishu_manager_preferences m
+        WHERE binding_id=? AND chat_id=? AND project_key IN ('',?) ORDER BY project_key DESC LIMIT 1`)
+        .bind(r.binding_id, r.chat_id, task.projectId).first<{ mode: string }>();
+      if (pref?.mode === "focus" || pref?.mode === "daily") continue;
+      if (!pref && rawEnv().LOOP_FEISHU_FOCUS === "1") continue;
+    }
+    if (routine && r.chat_type !== "p2p" && rawEnv().LOOP_FEISHU_FOCUS === "1") continue;
     await enqueueReply(
       db,
       r.binding_id,
@@ -315,7 +326,9 @@ async function deliver(
       `${key}:${r.binding_id}:${r.chat_id}:${r.message_id}`,
       { taskId, round: task.round, card,replyInThread:r.chat_type!=="p2p" },
     );
+  }
   if (!list.length) {
+    if (routine && rawEnv().LOOP_FEISHU_FOCUS === "1") return true;
     // 来源订阅已经齐全但当前绑定没有可投递的会话时，不改发到其他群。
     const source=await db.prepare(`SELECT id FROM feedbacks WHERE task_id=? AND source='feishu' LIMIT 1`).bind(taskId).first();
     if(source)return true;
@@ -353,6 +366,7 @@ export async function enqueueTaskNotification(
     stageCard(task, stage, origin, detail),
     fallbackText(`【${notice.tag}】${notice.heading}\n${notice.summary}`, task, detail ? `备注与反馈：${truncate(detail,6000)}`:undefined),
     snapshot,
+    ["received", "queued", "running", "plan_approved", "approved", "publishing"].includes(stage),
   );
 }
 
@@ -424,7 +438,9 @@ export async function scanStageEvents(db: Db, origin: string): Promise<number> {
       task?.round === event.round &&
       event.binding_id &&
       STAGE_NOTICES[event.stage] &&
-      event.stage !== "plan_reviewing"
+      event.stage !== "plan_reviewing" &&
+      (event.stage !== "needs_you" || !await db.prepare("SELECT id FROM human_questions WHERE task_id=? AND round=? LIMIT 1")
+        .bind(event.task_id, event.round).first())
     ) {
       const delivered=await enqueueTaskNotification(
         db,

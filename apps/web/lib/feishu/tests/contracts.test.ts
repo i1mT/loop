@@ -223,7 +223,7 @@ function messageDb(
         async all() {
           calls.push({ sql, values: statement.values });
           return {
-            results: options.projects ?? [{ id: "project", name: "网站" }],
+            results: sql.includes("FROM projects") ? options.projects ?? [{ id: "project", name: "网站" }] : [],
           };
         },
         async run() {

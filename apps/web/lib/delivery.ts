@@ -111,15 +111,15 @@ export async function previousProductionRecovery(db: Db, taskId: string, round: 
     .bind(taskId, round).first<{ round: number; sha: string; result: string | null; run: DeliveryState["productionRun"]; recovery: DeliveryState["recovery"] }>();
 }
 
-export async function deliveryAction(taskId: string, action: "merge" | "retry", head?: string, number?: number, tasks?: ReleaseTask[]) {
+export async function deliveryAction(taskId: string, action: "merge" | "retry", head?: string, number?: number, tasks?: ReleaseTask[], expectedRound?: number) {
   const db = await getDb();
   if (action === "merge") {
     if (!head || !/^[a-f0-9]{40,64}$/.test(head) || !Number.isSafeInteger(number) || number! < 1) return false;
     const statement = db.prepare(`WITH target AS (
       SELECT t.id,t.round FROM tasks t JOIN task_delivery d ON d.task_id=t.id AND d.round=t.round
       WHERE t.id=? AND t.stage='production_review' AND d.state->'release'->>'head'=? AND d.state->'release'->>'number'=?
-      AND d.state->>'productionMerge' IS NULL
-      AND (NOT jsonb_path_exists(d.state,'$.release.tasks[*].verification') OR d.state->'release'->'tasks'=?::jsonb) AND NOT EXISTS (
+      AND d.state->>'productionMerge' IS NULL AND (?::integer IS NULL OR t.round=?)
+      AND ((?::integer IS NULL AND NOT jsonb_path_exists(d.state,'$.release.tasks[*].verification')) OR d.state->'release'->'tasks'=?::jsonb) AND NOT EXISTS (
         SELECT 1 FROM tasks other JOIN task_delivery active ON active.task_id=other.id AND active.round=other.round
         WHERE other.project_id=t.project_id AND other.stage='production_deploy' AND active.repo=d.repo
         AND active.state->'release'->>'number'=d.state->'release'->>'number'
@@ -129,7 +129,7 @@ export async function deliveryAction(taskId: string, action: "merge" | "retry", 
       UPDATE task_delivery d SET state=d.state || jsonb_build_object('productionApproval',?::text),next_at=0
       FROM target x WHERE d.task_id=x.id AND d.round=x.round
     ) UPDATE tasks SET stage='production_deploy',error=NULL,updated_at=? WHERE id IN (SELECT id FROM target)`)
-      .bind(taskId, head, String(number), JSON.stringify(tasks ?? null), head, now());
+      .bind(taskId, head, String(number), expectedRound ?? null, expectedRound ?? null, expectedRound ?? null, JSON.stringify(tasks ?? null), head, now());
     const results = await db.batchReturning([projectLock(db, taskId), statement]);
     return results[1].rowCount === 1;
   }

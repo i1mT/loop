@@ -423,7 +423,7 @@ export async function serve(opts: ServeOptions): Promise<(() => Promise<void>) |
             a.retryAt = 0;
             log(`收到重新推送并创建 PR 的请求（会话 ${sid}）`);
           } else {
-            if (a.technicalPlan && item.kind === "message") {
+            if (a.technicalPlan && item.kind === "message" && !item.requestId) {
               const response = await planState(ctx, a);
               if (response && response.phase !== "implementing") {
                 // 新一轮的原始需求仍保留在收件箱，分析轮次使用相同会话。
@@ -442,7 +442,10 @@ export async function serve(opts: ServeOptions): Promise<(() => Promise<void>) |
                 });
                 d.reply(sid, `${item.body ?? ""}${TECHNICAL_PLAN_INSTRUCTION}`);
               } else if (!(await deliver(d, sid, { ...item, kind: item.kind }, log))) continue;
-            } else if (!(await deliver(d, sid, { ...item, kind: item.kind }, log))) continue;
+            } else if (!(await deliver(d, sid, { ...item, kind: item.kind }, log))) {
+              if (item.kind === "message" && item.requestId) break;
+              continue;
+            }
             if (item.kind === "message") {
               a.reportedHead = null;
               a.retryAt = 0;
@@ -813,6 +816,7 @@ async function handleTechnicalPlan(
   const plan = await planState(ctx, a);
   if (!plan) throw new Error("任务缺少技术方案记录，已经暂停实现");
   const meta = ctx.d.store.getMeta(sid)!;
+  if (meta.humanQuestion?.round === a.round) return true;
   if (plan.phase === "analyzing") {
     if (
       meta.planRound !== a.round ||
@@ -1019,6 +1023,7 @@ async function startOrReattach(ctx: Ctx, claim: Claim): Promise<void> {
   if (t.sessionId && d.store.getMeta(t.sessionId)) {
     const sid = t.sessionId;
     const meta = d.store.getMeta(sid)!;
+    if (!meta.humanQuestions) d.store.updateMeta(sid, { humanQuestions: true });
     // 按本机检出的 origin 选代码托管实现（自建 GitLab 用 REST API，其余仍走 gh）
     let forge: Forge;
     try {
@@ -1124,6 +1129,8 @@ async function startOrReattach(ctx: Ctx, claim: Claim): Promise<void> {
     sid = await d.start({
       taskId: t.id,
       analysisOnly: !!t.technicalPlan?.required,
+      humanQuestions: true,
+      round: t.round ?? 1,
       branchName: branchBase(t.id, t.title),
       repo: repoDir,
       agent: t.agent,
@@ -1443,6 +1450,7 @@ async function deliver(
   d: LoopDaemon,
   sid: string,
   item: {
+    id?: number;
     kind: "message" | "decision";
     body: string | null;
     requestId: string | null;
@@ -1457,6 +1465,9 @@ async function deliver(
     } else {
       if (!d.isLive(sid)) await d.resume(sid);
       if (!d.canStartInboxTurn(sid)) return false;
+      if (item.requestId && item.id != null) return d.replyToQuestion(sid, item.id, item.requestId, item.body ?? "", item.optionId === "resolved");
+      const meta = d.store.getMeta(sid);
+      if (meta?.humanQuestion?.round === (meta?.round ?? 1)) return false;
       d.reply(sid, item.body ?? "");
     }
     return true;
