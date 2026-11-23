@@ -52,7 +52,7 @@ export async function investigateProject(inquiry: ProjectInquiry, spec: AgentSpe
     const { sessionId, configOptions } = await connection.newSession(checkout);
     await applyModelConfig(connection, sessionId, configOptions as ConfigOption[] | undefined, inquiry);
     const stop = await connection.prompt(sessionId, [
-      "请阅读目录里的项目代码，回答下面的问题。只做调查，保持目录内容不变。不要安装依赖、启动服务、运行修改命令或联网。可以使用只读文件和搜索工具。用中文回答并注明相对文件路径和行号。证据不足时指出你缺什么。",
+      "你负责回答这个项目本身的问题。依据项目材料和用户给出的上下文作出判断。需要查证时阅读目录里的代码与文档，并注明相对路径和行号。把确认的事实、推测和建议写清楚，证据不足时向用户问具体问题。调查期间保持目录内容不变，只使用只读文件和搜索工具。用中文回复。",
       "\n问题\n" + inquiry.question,
     ].join("\n"));
     signal.throwIfAborted();

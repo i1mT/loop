@@ -4,7 +4,7 @@ import type { Job } from "../jobs/store.ts";
 import { enqueueReply } from "../jobs/store.ts";
 import { listHumanQuestions, type HumanQuestion } from "../../human-questions.ts";
 import { projectAccessSql } from "../../routing/access.ts";
-import { projectInquiryContext, queueProjectInquiry } from "./inquiries.ts";
+import { projectFromInquiryReply, queueProjectInquiry } from "./inquiries.ts";
 import { saveNotificationPreference } from "./preferences.ts";
 import { parseManagerCommand, understandManagerMessage, type ManagerCommand } from "./model.ts";
 import { approvalSelection, approveReview, managerTasks, publishedVersions, readManagerTaskHistory, reviewItems, reviewText, splitReviewInstruction, taskLine, type ManagerScope, type ReviewItem } from "./tasks.ts";
@@ -24,7 +24,7 @@ export interface TurnInput {
   material?: string;
   origin: string;
 }
-interface PreviousTurn { message: string; reply: string; review: ReviewItem[] | null }
+interface PreviousTurn { message: string; reply: string; review: ReviewItem[] | null; projectId: string | null }
 type QuestionList = { ids: string[]; card: unknown };
 interface TurnResult { reply: string; review?: ReviewItem[]; questionList?: QuestionList }
 
@@ -110,9 +110,9 @@ async function executeCommand(input: TurnInput, scope: ManagerScope, command: Ma
     case "investigate": {
       const projectId = command.projectId ?? scope.projectId ?? (projectIds.size === 1 ? [...projectIds][0] : undefined);
       if (!projectId || !projectIds.has(projectId) || (group && scope.projectId !== projectId)) {
-        return { reply: "这是个需要看代码的问题。请告诉我你在说哪个项目。" };
+        return { reply: "你想和哪个项目的 agent 聊？请告诉我项目名。" };
       }
-      return { reply: await queueProjectInquiry(input, projectId, command.question) };
+      return { reply: await queueProjectInquiry(input, projectId) };
     }
     case "reviews": {
       const review = await reviewItems(db, scope);
@@ -133,7 +133,6 @@ async function executeCommand(input: TurnInput, scope: ManagerScope, command: Ma
     }
     case "notifications": return { reply: await saveNotificationPreference(input, scope, command.mode, command.hour) };
     case "release": return { reply: await publishedVersions(db, scope, origin, command.sha) };
-    case "chat": return { reply: command.reply };
     case "create": {
       if (command.tasks.some(task => !projectIds.has(task.projectId) || (group && scope.projectId !== task.projectId)))
         return { reply: "请确认要交办的目标和项目。" };
@@ -202,19 +201,22 @@ export async function managerTurn(input: TurnInput): Promise<void> {
     ...(savedList ? { card: savedList.card, questionIds: savedList.ids } : {}),
   });
   if (saved?.reply) { await send(saved.reply, saved.review, saved.card); return; }
-  const previous = (await db.prepare(`SELECT message,reply,review FROM feishu_manager_turns
-    WHERE binding_id=? AND chat_id=? AND topic_id=? AND user_id=? AND reply IS NOT NULL AND id<>?
-    ORDER BY created_at DESC LIMIT 12`).bind(binding.id, chatId, topic, userId, job.id).all<PreviousTurn>()).results;
+  const previous = (await db.prepare(`SELECT t.message,t.reply,t.review,i.project_id AS "projectId" FROM feishu_manager_turns t
+    LEFT JOIN feishu_project_inquiries i ON i.turn_id=t.id
+    WHERE t.binding_id=? AND t.chat_id=? AND t.topic_id=? AND t.user_id=? AND t.reply IS NOT NULL AND t.id<>?
+    ORDER BY t.created_at DESC LIMIT 12`).bind(binding.id, chatId, topic, userId, job.id).all<PreviousTurn>()).results;
   let result: TurnResult;
   if (isApproval(text)) {
     result = await reviewReply(input, scope, previous);
   } else {
-    const projects = (await db.prepare(`SELECT p.id,p.name FROM projects p WHERE p.space_id=? AND p.archived_at IS NULL AND ${projectAccessSql("p")}
+    const projects = (await db.prepare(`SELECT p.id,p.name,p.github_repo AS repo FROM projects p WHERE p.space_id=? AND p.archived_at IS NULL AND ${projectAccessSql("p")}
       ${scope.projectId ? "AND p.id=?" : ""} ORDER BY p.name LIMIT 100`)
-      .bind(scope.spaceId, userId, ...(scope.projectId ? [scope.projectId] : [])).all<{ id: string; name: string }>()).results;
+      .bind(scope.spaceId, userId, ...(scope.projectId ? [scope.projectId] : [])).all<{ id: string; name: string; repo: string | null }>()).results;
     const named = projects.filter(p => text.includes(p.name));
+    const referenced = await projectFromInquiryReply(input);
     if (!scope.projectId && named.length === 1) scope.projectId = named[0].id;
-    const builtin: ManagerCommand | null = /(?:待审核|能批的|等我看|等我批)/.test(text) ? { intent: "reviews" }
+    if (!scope.projectId && named.length === 0 && referenced && projects.some(p => p.id === referenced)) scope.projectId = referenced;
+    const builtin: ManagerCommand | null = /^(?:列出)?(?:待审核|能批的|等我看|等我批)[？?。]?$/.test(text) ? { intent: "reviews" }
       : /^(?:我的待处理|有什么等我[？?]?|待我处理)$/.test(text) ? { intent: "questions" }
       : /^(?:最近|最新)(?:的)?(?:发布|上线版本)[？?]?$/.test(text) ? { intent: "release" }
       : /^(?:现在|目前|团队)?(?:工作进度|项目进度|有哪些在跑|谁在忙什么)[？?]?$/.test(text) ? { intent: "progress" }
@@ -227,10 +229,9 @@ export async function managerTurn(input: TurnInput): Promise<void> {
         LEFT JOIN space_machines sm ON sm.space_id=p.space_id AND sm.machine_id=m.id
         WHERE p.space_id=? AND ma.acp=1 AND ma.installed=1 AND (sm.shared=1 OR (NOT ? AND m.owner_user_id=?))`)
         .bind(scope.spaceId, group, userId).all<{ kind: string }>()).results.map(agent => agent.kind);
-      const codeContext = await projectInquiryContext(db, { bindingId: binding.id, chatId, topic, userId, projectId: scope.projectId });
-      command = await understandManagerMessage({ currentMessage: text, quotedMaterial: input.material, projects, agents, codeContext,
+      command = await understandManagerMessage({ currentMessage: text, quotedMaterial: referenced ? undefined : input.material, projects, agents,
         tasks: tasks.map(task => ({ id: task.id, summary: taskLine(task), round: task.round, productionSha: task.productionSha })),
-        history: previous.slice(0, 6).reverse().map(turn => ({ user: turn.message.slice(0, 2000), loop: turn.reply.slice(0, 2500) })),
+        history: previous.slice(0, 6).reverse().map(turn => ({ user: turn.message.slice(0, 2000), loop: turn.reply.slice(0, 2500), projectId: turn.projectId })),
       });
     }
     if (command && !saved?.command) await db.prepare("UPDATE feishu_manager_turns SET command=?::jsonb WHERE id=?").bind(JSON.stringify(command), job.id).run();

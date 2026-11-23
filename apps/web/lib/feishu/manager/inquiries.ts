@@ -18,8 +18,20 @@ const joins = `JOIN feishu_manager_turns t ON t.id=i.turn_id JOIN space_feishu_b
   JOIN projects p ON p.id=i.project_id JOIN machines m ON m.id=i.machine_id
   JOIN project_machines b ON b.project_id=p.id AND b.machine_id=m.id AND b.local_path=i.repo_path`;
 
-export async function queueProjectInquiry(input: TurnInput, projectId: string, question: string): Promise<string> {
+export async function projectFromInquiryReply(input: TurnInput): Promise<string | undefined> {
+  if (!input.parentId) return;
+  const row = await input.db.prepare(`SELECT i.project_id FROM feishu_project_inquiries i
+    JOIN feishu_manager_turns t ON t.id=i.turn_id
+    JOIN feishu_jobs j ON j.dedupe_key='project-inquiry:'||i.turn_id AND j.binding_id=t.binding_id
+    WHERE t.binding_id=? AND t.chat_id=? AND j.remote_message_id=?`)
+    .bind(input.binding.id, input.chatId, input.parentId).first<{ project_id: string }>();
+  return row?.project_id;
+}
+
+export async function queueProjectInquiry(input: TurnInput, projectId: string): Promise<string> {
   const { db, job, binding, group, messageId } = input;
+  const question = [input.text, input.material && "用户引用或附带的材料\n" + input.material]
+    .filter(Boolean).join("\n\n").slice(0, 8000);
   const at = Date.now();
   const result = await db.batchReturning([
     routingLock(db),
@@ -37,20 +49,29 @@ export async function queueProjectInquiry(input: TurnInput, projectId: string, q
       .bind(question, messageId, group, at, job.id, binding.id, projectId, group, at - ONLINE_MS),
   ]);
   if (!result[1].rowCount && !await db.prepare("SELECT turn_id FROM feishu_project_inquiries WHERE turn_id=?").bind(job.id).first()) {
-    return "要回答这个问题得看项目代码。当前没有可以接代码调查的机器。请确认项目绑定了本地 Git 仓库，并且执行机器已升级到支持代码调查的 Loop daemon。";
+    return "当前没有机器可以接这个项目的问题。请确认项目已绑定本地 Git 仓库，且执行机器上的 Loop daemon 已升级到支持项目问答的版本。";
   }
-  return "我已把问题排给这个项目的 agent。它会查看本地仓库，查到依据后在这里回复。";
+  return "我已把问题转给这个项目的 agent。它会在这里回复。";
 }
 
 export async function claimProjectInquiry(db: Db, machineId: string) {
   const now = Date.now();
-  return db.prepare(`WITH candidate AS (
+  const inquiry = await db.prepare(`WITH candidate AS (
       SELECT i.turn_id FROM feishu_project_inquiries i ${joins}
       WHERE i.machine_id=? AND i.finished_at IS NULL AND i.lease_until<=? AND ${allowed}
       ORDER BY i.created_at,i.turn_id LIMIT 1 FOR UPDATE OF i SKIP LOCKED
     ) UPDATE feishu_project_inquiries i SET lease_id=?,lease_until=? FROM candidate c WHERE i.turn_id=c.turn_id
     RETURNING i.turn_id AS id,i.lease_id AS "leaseId",i.repo_path AS "repoPath",i.agent,i.model,i.effort,i.question`)
-    .bind(machineId, now, crypto.randomUUID(), now + INQUIRY_LEASE_MS).first();
+    .bind(machineId, now, crypto.randomUUID(), now + INQUIRY_LEASE_MS)
+    .first<{ id: string; leaseId: string; repoPath: string; agent: string; model: string | null; effort: string | null; question: string }>();
+  if (!inquiry) return null;
+  const context = await priorInquiryAnswers(db, inquiry.id);
+  if (!context.length) return inquiry;
+  // 原问题保持在前。上一轮的 agent 答复随问题给执行机，兼容只读 question 字段的 daemon。
+  const previous = context.map(item => [
+    "所查提交 " + item.commitSha, "用户的问题\n" + item.question, "项目 agent 的答复\n" + item.answer,
+  ].join("\n")).join("\n\n");
+  return { ...inquiry, question: inquiry.question + "\n\n同一话题中项目 agent 已给出的答复\n" + previous };
 }
 
 export async function finishProjectInquiry(db: Db, input: { id: string; leaseId: string; daemonId: string; answer: string; commitSha: string | null }) {
@@ -81,11 +102,13 @@ export async function scanProjectInquiryReplies(db: Db, turnId?: string) {
   }
 }
 
-export async function projectInquiryContext(db: Db, scope: { bindingId: string; chatId: string; topic: string; userId: string; projectId: string | null }) {
-  return (await db.prepare(`SELECT p.name AS project,i.project_id AS "projectId",i.question,LEFT(i.answer,4000) AS answer,i.commit_sha AS "commitSha"
+async function priorInquiryAnswers(db: Db, turnId: string) {
+  return (await db.prepare(`SELECT LEFT(i.question,2000) AS question,LEFT(i.answer,4000) AS answer,i.commit_sha AS "commitSha"
     FROM feishu_project_inquiries i ${joins}
-    WHERE t.binding_id=? AND t.chat_id=? AND t.topic_id=? AND t.user_id=?
-      AND i.commit_sha IS NOT NULL AND ${allowed} ${scope.projectId ? "AND i.project_id=?" : ""}
+    JOIN feishu_project_inquiries current ON current.turn_id=? AND current.project_id=i.project_id
+    JOIN feishu_manager_turns turn ON turn.id=current.turn_id AND turn.binding_id=t.binding_id
+      AND turn.chat_id=t.chat_id AND turn.topic_id=t.topic_id AND turn.user_id=t.user_id
+    WHERE i.created_at<current.created_at AND i.commit_sha IS NOT NULL AND ${allowed}
     ORDER BY i.finished_at DESC LIMIT 3`)
-    .bind(scope.bindingId, scope.chatId, scope.topic, scope.userId, ...(scope.projectId ? [scope.projectId] : [])).all()).results;
+    .bind(turnId).all<{ question: string; answer: string; commitSha: string }>()).results;
 }

@@ -140,13 +140,13 @@ test("飞书经理消费原会话选项题，并逐项拒绝已变化的审核",
     assert.equal((await getHumanQuestion(db, peerQuestion))?.answer, null);
 
     let modelReply: unknown;
-    let onModelRequest: (() => void) | undefined;
+    let onModelRequest: ((payload: { messages: { role: string; content: string }[] }) => void) | undefined;
     const model = createServer(async (req, res) => {
       let body = "";
       for await (const chunk of req) body += chunk;
       const payload = JSON.parse(body);
       assert.equal(payload.model, "example-model");
-      onModelRequest?.();
+      onModelRequest?.(payload);
       res.setHeader("content-type", "application/json").end(JSON.stringify({ choices: [{ message: { content: JSON.stringify(modelReply) } }] }));
     });
     await new Promise<void>(resolve => model.listen(0, "127.0.0.1", resolve));
@@ -167,7 +167,7 @@ test("飞书经理消费原会话选项题，并逐项拒绝已变化的审核",
       assert.ok(inquiry);
       assert.equal(inquiry.repoPath, "/example/checkout/orders");
       assert.equal(inquiry.agent, "grok");
-      assert.equal(inquiry.question, "在哪里解析 CSV 导出列？");
+      assert.equal(inquiry.question, "订单项目在哪里解析 CSV 导出列？");
       assert.equal(await claimProjectInquiry(db, machine), null);
       const result = { id: inquiry.id, daemonId: machine, leaseId: inquiry.leaseId, answer: "src/export.ts:24 定义了 CSV 列。", commitSha: "c".repeat(40) };
       assert.equal(await finishProjectInquiry(db, { ...result, leaseId: "expired-lease" }), false);
@@ -175,9 +175,13 @@ test("飞书经理消费原会话选项题，并逐项拒绝已变化的审核",
       assert.equal(await finishProjectInquiry(db, result), false);
       await drain();
       assert.equal(calls.filter(call => call.url.endsWith("/inquiry/reply") && call.body.content?.includes("src/export.ts:24")).length, 1);
-      modelReply = { intent: "chat", reply: "要看导出速度，还是文件格式？" };
-      const chatKey = await queueMessage("chat", "导出体验我想重新聊聊");
-      onModelRequest = () => {
+      modelReply = { intent: "investigate" };
+      const inquiryReplyId = await db.prepare("SELECT remote_message_id FROM feishu_jobs WHERE dedupe_key=?")
+        .bind("project-inquiry:" + inquiry.id).first<{ remote_message_id: string }>();
+      assert.ok(inquiryReplyId?.remote_message_id);
+      const chatKey = await queueMessage("chat", "能再解释一下你刚才的判断吗？", inquiryReplyId.remote_message_id);
+      onModelRequest = payload => {
+        assert.ok(!JSON.stringify(payload.messages).includes("src/export.ts:24"));
         const reaction = calls.filter(call => call.url.endsWith("/chat/reactions"));
         assert.equal(reaction.length, 1);
         assert.deepEqual(reaction[0].body, { reaction_type: { emoji_type: "Typing" } });
@@ -187,15 +191,25 @@ test("飞书经理消费原会话选项题，并逐项拒绝已变化的审核",
         processFeishuCallbackJob(db, key, origin, chatKey, fetchImpl),
         processFeishuCallbackJob(db, key, origin, chatKey, fetchImpl),
       ]);
-      assert.equal(calls.filter(call => call.url.endsWith("/chat/reply") && call.body.content?.includes("要看导出速度")).length, 1);
+      assert.equal(calls.filter(call => call.url.endsWith("/chat/reply") && call.body.content?.includes("转给这个项目的 agent")).length, 1);
+      const continued = await claimProjectInquiry(db, machine);
+      assert.ok(continued);
+      assert.ok(continued.question.startsWith("能再解释一下你刚才的判断吗？"));
+      assert.ok(continued.question.includes(result.answer));
+      assert.equal(await finishProjectInquiry(db, { ...result, ...continued, daemonId: machine }), true);
       denyTypingReaction = true;
       onModelRequest = () => {
         assert.ok(calls.some(call => call.url.endsWith("/fallback/reply") && call.body.content?.includes("正在处理")));
       };
+      modelReply = { intent: "investigate", projectId: project.id };
       await processFeishuCallbackJob(db, key, origin, await queueMessage("fallback", "能一起聊下导出体验吗"), fetchImpl);
-      assert.ok(calls.some(call => call.url.endsWith("/fallback/reply") && call.body.content?.includes("要看导出速度")));
+      assert.ok(calls.some(call => call.url.endsWith("/fallback/reply") && call.body.content?.includes("转给这个项目的 agent")));
       denyTypingReaction = false;
       onModelRequest = undefined;
+      modelReply = { intent: "chat", reply: "模型生成的项目结论" };
+      await send("unsupported", "没说哪个项目的问题");
+      assert.ok(calls.some(call => call.url.endsWith("/unsupported/reply")));
+      assert.ok(!calls.some(call => call.url.endsWith("/unsupported/reply") && call.body.content?.includes("模型生成的项目结论")));
       modelReply = { intent: "create", tasks: [
         { projectId: project.id, title: "整理报表接口", body: "保证旧接口兼容" },
         { projectId: nextProject.id, title: "接入报表界面", body: "等待报表接口发布", after: [0] },
