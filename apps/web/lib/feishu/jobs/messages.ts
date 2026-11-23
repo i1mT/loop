@@ -5,7 +5,7 @@ import { interpretQuestionReply, linkedUser, questionForMessage } from "./questi
 import type { Db } from "../../pg.ts";
 import { digest } from "../crypto.ts";
 import type { Binding } from "../bindings.ts";
-import { FeishuClient } from "../client.ts";
+import { FeishuApiError, type FeishuClient } from "../client.ts";
 import { enqueueReply, type Job } from "./store.ts";
 const CREATE_COMMAND = /^(?:请(?:帮我)?\s*)?(?:创建|新建|提交)(?:一个|一条)?(?:任务|反馈)(?:\s*[:：]|\s+|$)/;
 
@@ -114,11 +114,25 @@ export async function processMessage(
     await reply(result.ok ? (result.resolved ? "已记录决定，等待原会话接续。" : "追问已交给原智能体，这道题仍等你决定。") : result.error);
     return;
   }
-  const askManager = async (input: string, material?: string) => managerTurn({
-    db, binding, job, origin, text: input, material, userId: identity.user_id,
-    projectId: route?.project_id ?? null, group: message.chat_type === "group", chatId: message.chat_id,
-    messageId: message.message_id, parentId: message.parent_id, rootId: message.root_id,
-  });
+  const askManager = async (input: string, material?: string) => {
+    // 首次领取才发回执，重试继续使用同一个作业。
+    if (job.attempts === 1 && hasManagerModel()) {
+      try {
+        await client.reactTyping(message.message_id, AbortSignal.timeout(2500));
+      } catch (error) {
+        // 明确被飞书拒绝时用文字。超时可能已经加上表情，继续处理即可。
+        if (error instanceof FeishuApiError) {
+          await client.reply(message.message_id, "收到，正在处理。", job.id, message.chat_type === "group", AbortSignal.timeout(2500))
+            .catch(() => undefined);
+        }
+      }
+    }
+    return managerTurn({
+      db, binding, job, origin, text: input, material, userId: identity.user_id,
+      projectId: route?.project_id ?? null, group: message.chat_type === "group", chatId: message.chat_id,
+      messageId: message.message_id, parentId: message.parent_id, rootId: message.root_id,
+    });
+  };
   const projects = (
     await db
       .prepare(

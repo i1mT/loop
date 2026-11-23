@@ -12,7 +12,7 @@ import { createProject, createTask } from "../../tasks.ts";
 import { saveBinding } from "../bindings.ts";
 import { scanDailySummaries } from "../manager/preferences.ts";
 import { enqueue } from "../jobs/store.ts";
-import { processFeishuJobs } from "../jobs/runner.ts";
+import { processFeishuCallbackJob, processFeishuJobs } from "../jobs/runner.ts";
 
 const database = process.env.DATABASE_URL;
 const key = Buffer.alloc(32, 7).toString("base64");
@@ -47,19 +47,26 @@ test("飞书经理消费原会话选项题，并逐项拒绝已变化的审核",
     ], business: { id: questionId, round: 1, evidence: "有客户通过列号导入数据。" } }, at: Date.now() },
     { seq: 1, kind: "status", payload: { state: "needs_you" }, at: Date.now() },
   ];
+  let denyTypingReaction = false;
   const calls: { url: string; method: string; body: { content?: string; uuid?: string } }[] = [];
   const fetchImpl: typeof fetch = async (url, init) => {
     if (String(url).includes("/auth/")) return Response.json({ code: 0, tenant_access_token: "example-token" });
     const body = JSON.parse(String(init?.body));
     calls.push({ url: String(url), method: init?.method ?? "GET", body });
+    if (denyTypingReaction && String(url).endsWith("/reactions")) return Response.json({ code: 99991672 });
     return Response.json({ code: 0, data: { message_id: "om_" + body.uuid } });
   };
   const drain = () => processFeishuJobs(db, key, origin, 50, fetchImpl);
-  const send = async (id: string, text: string, parent_id?: string) => {
-    await enqueue(db, binding.id, "inbox", "manager-test:" + suffix + ":" + id, {
+  const queueMessage = async (id: string, text: string, parent_id?: string) => {
+    const jobKey = "manager-test:" + suffix + ":" + id;
+    await enqueue(db, binding.id, "inbox", jobKey, {
       sender: { sender_id: { open_id: "example-user" }, sender_type: "user" },
       message: { message_id: id, chat_id: "oc_private", chat_type: "p2p", message_type: "text", content: JSON.stringify({ text }), parent_id },
     });
+    return jobKey;
+  };
+  const send = async (id: string, text: string, parentId?: string) => {
+    await queueMessage(id, text, parentId);
     assert.equal((await drain()).failed, 0);
   };
   try {
@@ -132,11 +139,13 @@ test("飞书经理消费原会话选项题，并逐项拒绝已变化的审核",
     assert.equal((await getHumanQuestion(db, peerQuestion))?.answer, null);
 
     let modelReply: unknown;
+    let onModelRequest: (() => void) | undefined;
     const model = createServer(async (req, res) => {
       let body = "";
       for await (const chunk of req) body += chunk;
       const payload = JSON.parse(body);
       assert.equal(payload.model, "example-model");
+      onModelRequest?.();
       res.setHeader("content-type", "application/json").end(JSON.stringify({ choices: [{ message: { content: JSON.stringify(modelReply) } }] }));
     });
     await new Promise<void>(resolve => model.listen(0, "127.0.0.1", resolve));
@@ -146,8 +155,26 @@ test("飞书经理消费原会话选项题，并逐项拒绝已变化的审核",
     process.env.LOOP_MANAGER_BASE_URL = "http://127.0.0.1:" + modelPort + "/v1";
     try {
       modelReply = { intent: "chat", reply: "要看导出速度，还是文件格式？" };
-      await send("chat", "导出体验我想重新聊聊");
-      assert.ok(calls.some(call => call.body.content?.includes("要看导出速度")));
+      const chatKey = await queueMessage("chat", "导出体验我想重新聊聊");
+      onModelRequest = () => {
+        const reaction = calls.filter(call => call.url.endsWith("/chat/reactions"));
+        assert.equal(reaction.length, 1);
+        assert.deepEqual(reaction[0].body, { reaction_type: { emoji_type: "Typing" } });
+        assert.ok(!calls.some(call => call.url.endsWith("/chat/reply")));
+      };
+      await Promise.all([
+        processFeishuCallbackJob(db, key, origin, chatKey, fetchImpl),
+        processFeishuCallbackJob(db, key, origin, chatKey, fetchImpl),
+      ]);
+      assert.equal(calls.filter(call => call.url.endsWith("/chat/reply") && call.body.content?.includes("要看导出速度")).length, 1);
+      denyTypingReaction = true;
+      onModelRequest = () => {
+        assert.ok(calls.some(call => call.url.endsWith("/fallback/reply") && call.body.content?.includes("正在处理")));
+      };
+      await processFeishuCallbackJob(db, key, origin, await queueMessage("fallback", "能一起聊下导出体验吗"), fetchImpl);
+      assert.ok(calls.some(call => call.url.endsWith("/fallback/reply") && call.body.content?.includes("要看导出速度")));
+      denyTypingReaction = false;
+      onModelRequest = undefined;
       modelReply = { intent: "create", tasks: [
         { projectId: project.id, title: "整理报表接口", body: "保证旧接口兼容" },
         { projectId: nextProject.id, title: "接入报表界面", body: "等待报表接口发布", after: [0] },

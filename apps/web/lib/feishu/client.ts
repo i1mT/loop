@@ -118,8 +118,9 @@ export class FeishuClient {
     body?: unknown,
     method = body ? "POST" : "GET",
     authenticated = true,
+    signal?: AbortSignal,
   ): Promise<T> {
-    const token = authenticated ? await this.accessToken() : null;
+    const token = authenticated ? await this.accessToken(signal) : null;
     const response = await this.fetchImpl(
       `https://open.feishu.cn/open-apis/${route}`,
       {
@@ -129,7 +130,7 @@ export class FeishuClient {
           ...(token ? { authorization: `Bearer ${token}` } : {}),
         },
         ...(body ? { body: JSON.stringify(body) } : {}),
-        signal: AbortSignal.timeout(15000),
+        signal: signal ?? AbortSignal.timeout(15000),
       },
     );
     const declared = Number(response.headers.get("content-length") || 0);
@@ -142,7 +143,7 @@ export class FeishuClient {
       );
     return (payload.data ?? payload) as T;
   }
-  private async accessToken(): Promise<string> {
+  private async accessToken(signal?: AbortSignal): Promise<string> {
     if (this.token) return this.token;
     const payload = await this.request<{ tenant_access_token: string }>(
       "auth/v3/tenant_access_token/internal",
@@ -152,6 +153,7 @@ export class FeishuClient {
       },
       "POST",
       false,
+      signal,
     );
     if (!payload.tenant_access_token) throw new Error("飞书未返回应用访问凭据");
     this.token = payload.tenant_access_token;
@@ -193,10 +195,22 @@ export class FeishuClient {
       } catch { return ""; }
     }).filter(Boolean).join("\n").slice(0, 6000);
   }
-  async reply(messageId: string, text: string, uuid: string, replyInThread = false): Promise<string> {
+  async reactTyping(messageId: string, signal: AbortSignal): Promise<void> {
+    await this.request(
+      `im/v1/messages/${encodeURIComponent(messageId)}/reactions`,
+      { reaction_type: { emoji_type: "Typing" } },
+      "POST",
+      true,
+      signal,
+    );
+  }
+  async reply(messageId: string, text: string, uuid: string, replyInThread = false, signal?: AbortSignal): Promise<string> {
     const result = await this.request<{ message_id: string }>(
       `im/v1/messages/${encodeURIComponent(messageId)}/reply`,
       { msg_type: "text", content: JSON.stringify({ text }), uuid, ...(replyInThread ? {reply_in_thread:true} : {}) },
+      "POST",
+      true,
+      signal,
     );
     return result.message_id;
   }
