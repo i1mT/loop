@@ -1,6 +1,7 @@
 "use client";
 import clsx from "clsx";
 import Link from "next/link";
+import { Button } from "@/components/coss/controls/button";
 import { usePathname } from "next/navigation";
 
 export interface RouteTab {
@@ -21,19 +22,20 @@ export function RouteTabs({ tabs, label, className, variant = "default" }: { tab
       {tabs.map((t) => {
         const active = t.exact ? path === t.href : path === t.href || path.startsWith(`${t.href}/`);
         return (
-          <Link
+          <Button
             key={t.href}
-            href={t.href}
+            render={<Link href={t.href} />}
+            variant="ghost"
             aria-current={active ? "page" : undefined}
             className={clsx(
               "relative inline-flex shrink-0 items-center whitespace-nowrap text-[13px] font-medium transition-colors focus-visible:outline-offset-[-3px]",
-              workspace ? "h-11 px-1.5 after:absolute after:inset-x-0 after:bottom-0 after:h-0.5 after:rounded-full" : "-mb-px h-10 border-b-2 px-3",
-              active ? (workspace ? "font-semibold text-ink after:bg-signal" : "border-ink text-ink") : "border-transparent text-ink-2 hover:text-ink",
+              workspace ? "my-1 px-2" : "my-1 px-3",
+              active ? "bg-sidebar-accent font-semibold text-sidebar-accent-foreground hover:bg-sidebar-accent" : "text-muted-foreground",
             )}
           >
             {t.label}
             {t.count !== undefined && t.count > 0 && <span className="num ml-1.5 rounded-full bg-sunken px-1.5 text-[11px] leading-5 text-ink-2">{t.count}</span>}
-          </Link>
+          </Button>
         );
       })}
     </nav>

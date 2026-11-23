@@ -4,6 +4,9 @@ import { ImagePlus, Loader2 } from "lucide-react";
 import { useRef, useState } from "react";
 import Markdown from "react-markdown";
 import remarkGfm from "remark-gfm";
+import { Button } from "./button.tsx";
+import { Textarea } from "./field.tsx";
+import { Tabs, TabsList, TabsTab } from "@/components/coss/layout/tabs";
 import { request } from "@/lib/client-api.ts";
 
 const IMAGE_TYPES = ["image/png", "image/jpeg", "image/gif", "image/webp"];
@@ -85,25 +88,12 @@ export function MarkdownEditor({ value, onChange, id, placeholder, onError }: { 
   return (
     <div className="flex h-full min-h-0 min-w-0 flex-col bg-card">
       <div className="flex shrink-0 items-center justify-between gap-2 border-b border-line px-3">
-        <div role="tablist" aria-label="编辑模式" className="flex lg:hidden">
-          {(
-            [
-              ["write", "编写"],
-              ["preview", "预览"],
-            ] as const
-          ).map(([k, label]) => (
-            <button
-              key={k}
-              type="button"
-              role="tab"
-              aria-selected={tab === k}
-              onClick={() => setTab(k)}
-              className={clsx("-mb-px h-9 cursor-pointer border-b-2 px-3 text-[13px] font-medium transition-colors", tab === k ? "border-ink text-ink" : "border-transparent text-ink-2 hover:text-ink")}
-            >
-              {label}
-            </button>
-          ))}
-        </div>
+        <Tabs value={tab} onValueChange={(next) => setTab(next as typeof tab)} className="lg:hidden">
+          <TabsList size="sm" aria-label="编辑模式">
+            <TabsTab value="write">编写</TabsTab>
+            <TabsTab value="preview">预览</TabsTab>
+          </TabsList>
+        </Tabs>
         <p className="hidden text-xs text-ink-3 lg:block">Markdown · 粘贴或拖入图片即可上传 · 右侧实时预览</p>
         <div className="flex items-center gap-2 text-xs text-ink-2">
           {pending > 0 && (
@@ -112,10 +102,10 @@ export function MarkdownEditor({ value, onChange, id, placeholder, onError }: { 
               上传图片中…
             </span>
           )}
-          <button type="button" onClick={() => picker.current?.click()} className="inline-flex h-7 cursor-pointer items-center gap-1 rounded-control px-2 text-ink-2 hover:bg-sunken hover:text-ink">
+          <Button size="sm" variant="ghost" onClick={() => picker.current?.click()}>
             <ImagePlus className="size-4" aria-hidden />
             插入图片
-          </button>
+          </Button>
           <input
             ref={picker}
             type="file"
@@ -149,7 +139,8 @@ export function MarkdownEditor({ value, onChange, id, placeholder, onError }: { 
             }
           }}
         >
-          <textarea
+          <Textarea
+            unstyled
             ref={ta}
             id={id}
             value={value}
@@ -163,7 +154,7 @@ export function MarkdownEditor({ value, onChange, id, placeholder, onError }: { 
             }}
             placeholder={placeholder}
             spellCheck={false}
-            className="block h-full w-full resize-none bg-transparent px-5 py-4 font-mono text-[13px] leading-relaxed text-ink outline-none placeholder:text-ink-3"
+            className="block h-full w-full [&_textarea]:h-full [&_textarea]:resize-none [&_textarea]:bg-transparent [&_textarea]:px-5 [&_textarea]:py-4 [&_textarea]:font-mono [&_textarea]:text-[13px] [&_textarea]:leading-relaxed"
           />
           {dragging && <div className="pointer-events-none absolute inset-2 grid place-items-center rounded-card border-2 border-dashed border-signal bg-card/80 text-sm text-ink">松开即可上传图片</div>}
         </div>

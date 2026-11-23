@@ -64,9 +64,9 @@ export function PoolBar({ projectId }: { projectId: string }) {
           <li key={f.id} className="flex items-center gap-3 px-4 py-2 text-[13px]">
             <span className="min-w-0 flex-1 truncate">{f.title}</span>
             {f.scale && <span className="shrink-0 text-xs text-ink-3">规模 {SCALE_LABEL[f.scale] ?? f.scale}</span>}
-            <button type="button" className="shrink-0 text-xs text-ink-2 underline underline-offset-2 hover:text-bad disabled:opacity-50" disabled={busy !== null} onClick={() => withdraw(f.id)}>
+            <Button size="sm" variant="ghost" className="shrink-0 text-xs hover:text-destructive-foreground" disabled={busy !== null} onClick={() => withdraw(f.id)}>
               {busy === f.id ? "撤回中" : "撤回"}
-            </button>
+            </Button>
           </li>
         ))}
       </ul>

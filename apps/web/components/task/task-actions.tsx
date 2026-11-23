@@ -1,5 +1,5 @@
 "use client";
-import * as Menu from "@radix-ui/react-dropdown-menu";
+import { Menu, MenuItem, MenuPopup, MenuSeparator, MenuTrigger } from "@/components/coss/overlays/menu";
 import { Archive, ArchiveRestore, MoreHorizontal, Pencil, RotateCcw, XCircle } from "lucide-react";
 import { useRouter } from "next/navigation";
 import { useState, type ReactNode } from "react";
@@ -36,14 +36,11 @@ export function TaskActions({ task, reload, onCancel }: { task: TaskItem; reload
 
   return (
     <>
-      <Menu.Root>
-        <Menu.Trigger asChild>
-          <Button aria-label="更多操作" title="任务操作" className="size-9 shrink-0 px-0">
-            <MoreHorizontal className="size-4" aria-hidden />
-          </Button>
-        </Menu.Trigger>
-        <Menu.Portal>
-          <Menu.Content align="end" sideOffset={6} className="z-50 min-w-40 rounded-card border border-line bg-card p-1 text-[13px] shadow-lg">
+      <Menu>
+        <MenuTrigger render={<Button aria-label="更多操作" title="任务操作" className="size-9 px-0" />}>
+          <MoreHorizontal className="size-4" aria-hidden />
+        </MenuTrigger>
+        <MenuPopup align="end" sideOffset={6} className="min-w-40">
             {!archived && (
               <Item
                 icon={<Pencil className="size-4" aria-hidden />}
@@ -75,7 +72,7 @@ export function TaskActions({ task, reload, onCancel }: { task: TaskItem; reload
               </Item>
             )}
             {onCancel && !archived && <>
-              <Menu.Separator className="my-1 h-px bg-line" />
+              <MenuSeparator />
               <Item icon={<XCircle className="size-4" aria-hidden />} onSelect={onCancel} danger>取消任务</Item>
             </>}
             {(archived || canArchive(task.stage)) && (
@@ -96,9 +93,8 @@ export function TaskActions({ task, reload, onCancel }: { task: TaskItem; reload
                 {archived ? "恢复" : "归档"}
               </Item>
             )}
-          </Menu.Content>
-        </Menu.Portal>
-      </Menu.Root>
+        </MenuPopup>
+      </Menu>
 
       <Dialog open={editing} onOpenChange={setEditing} title="编辑任务" description={canEditBody ? "任务还没开始，标题和正文都可以改。" : "任务已经开始，只能改标题；想调整要求请在会话里回复。"}>
         <div className="grid gap-4">
@@ -134,9 +130,9 @@ export function TaskActions({ task, reload, onCancel }: { task: TaskItem; reload
 
 function Item({ icon, children, onSelect, danger }: { icon: ReactNode; children: ReactNode; onSelect: () => void; danger?: boolean }) {
   return (
-    <Menu.Item onSelect={onSelect} className={`flex cursor-pointer items-center gap-2 rounded-control px-2.5 py-2 outline-none data-[highlighted]:bg-sunken ${danger ? "text-bad" : "text-ink"}`}>
+    <MenuItem onClick={onSelect} variant={danger ? "destructive" : "default"}>
       {icon}
       {children}
-    </Menu.Item>
+    </MenuItem>
   );
 }

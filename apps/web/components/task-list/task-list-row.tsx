@@ -16,7 +16,7 @@ export function TaskListRow({ task, showProject, className }: { task: TaskItem; 
   return (
     <Link
       href={`/tasks/${task.id}`}
-      className={clsx("task-list-row group relative isolate grid min-w-0 flex-1 grid-cols-[1fr_auto] items-center gap-x-3 gap-y-1.5 py-3 pr-4 pl-2 sm:grid-cols-[9rem_minmax(0,1fr)_auto]", className)}
+      className={clsx("task-list-row group relative isolate grid overflow-hidden min-w-0 flex-1 grid-cols-[1fr_auto] items-center gap-x-3 gap-y-1.5 py-3 pr-4 pl-2 sm:grid-cols-[9rem_minmax(0,1fr)_auto]", className)}
       data-executing={executing || undefined}
       data-task-phase={phase}
     >

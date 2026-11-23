@@ -1,7 +1,8 @@
 "use client";
 import { useEffect, useState } from "react";
 import { Button } from "@/components/ui/button.tsx";
-import { Checkbox, Field, Input, Select } from "@/components/ui/field.tsx";
+import { Picker } from "@/components/ui/select.tsx";
+import { Checkbox, Field, Input } from "@/components/ui/field.tsx";
 import { Card } from "@/components/ui/page-header.tsx";
 import { ErrorState, InlineError, Skeleton } from "@/components/ui/states.tsx";
 import { useToast } from "@/components/ui/toast.tsx";
@@ -67,13 +68,8 @@ export default function MergeSettings() {
           <div className="grid gap-4 sm:grid-cols-2">
             <Field label="合并门槛" hint="规模小于等于它的才进池">
               {(id) => (
-                <Select id={id} value={maxScale} onChange={(e) => setMaxScale(e.target.value as Settings["maxScale"])}>
-                  {(["tiny", "small", "medium", "large"] as const).map((k) => (
-                    <option key={k} value={k}>
-                      {SCALE_LABEL[k]}{k === "tiny" ? "（只合并最小一档）" : k === "small" ? "（微小和小）" : k === "medium" ? "（微小、小和中）" : "（全部）"}
-                    </option>
-                  ))}
-                </Select>
+                <Picker id={id} value={maxScale} onChange={(value) => setMaxScale(value as Settings["maxScale"])}
+                  options={(["tiny", "small", "medium", "large"] as const).map((value) => ({ value, label: SCALE_LABEL[value] }))} />
               )}
             </Field>
             <Field label="每批条数" hint="池里攒够这么多条就合成一个任务（2–10）">

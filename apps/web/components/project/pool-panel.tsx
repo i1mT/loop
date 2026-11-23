@@ -79,9 +79,9 @@ export function PoolPanel({ pool, items }: { pool: GlobalPool; items: GlobalPool
                     {{ sdk: "网站 SDK", api: "API", manual: "手动创建" }[f.source] ?? f.source} · {timeAgo(f.created_at)}
                   </div>
                 </div>
-                <button type="button" className="shrink-0 pt-0.5 text-xs text-ink-2 underline underline-offset-2 hover:text-bad disabled:opacity-50" disabled={busy !== null} onClick={() => withdraw(f.id)}>
+                <Button size="sm" variant="ghost" className="shrink-0 text-xs hover:text-destructive-foreground" disabled={busy !== null} onClick={() => withdraw(f.id)}>
                   {busy === `w:${f.id}` ? "撤回中" : "撤回"}
-                </button>
+                </Button>
               </li>
             ))}
           </ul>

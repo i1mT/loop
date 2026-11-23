@@ -1,11 +1,11 @@
 "use client";
-import clsx from "clsx";
 import { Archive, ArchiveRestore, ListChecks, Plus, Search } from "lucide-react";
 import { useMemo, useState } from "react";
-import { TaskActivity } from "@/components/task-list/task-activity.tsx";
 import { TaskListRow } from "@/components/task-list/task-list-row.tsx";
 import { Button, LinkButton } from "@/components/ui/button.tsx";
-import { Input, Select } from "@/components/ui/field.tsx";
+import { CheckboxControl, Input } from "@/components/ui/field.tsx";
+import { Picker } from "@/components/ui/select.tsx";
+import { Tabs, TabsList, TabsTab } from "@/components/coss/layout/tabs";
 import { Card, PageHeader } from "@/components/ui/page-header.tsx";
 import { EmptyState, ErrorState, RowsSkeleton } from "@/components/ui/states.tsx";
 import { useToast } from "@/components/ui/toast.tsx";
@@ -82,64 +82,33 @@ export default function TasksPage() {
       />
 
       <div className="mb-3 flex flex-wrap items-center gap-2">
-        <div role="tablist" aria-label="按状态筛选" className="flex flex-wrap gap-1">
-          {(["all", ...GROUP_ORDER] as ("all" | Group)[]).map((g) => {
-            const n = counts[g] ?? 0;
-            const on = filter === g && !onPool;
-            return (
-              <button
-                key={g}
-                role="tab"
-                aria-selected={on}
-                onClick={() => setFilter(g)}
-                className={clsx("inline-flex h-8 cursor-pointer items-center gap-1.5 rounded-control px-2.5 text-[13px] transition-colors", on ? "bg-ink text-card" : "text-ink-2 hover:bg-sunken hover:text-ink")}
-              >
-                {g === "all" ? "全部" : GROUP_LABEL[g]}
-                <span className={clsx("num text-[11px]", on ? "text-card/70" : "text-ink-3")}>{n}</span>
-              </button>
-            );
-          })}
-          {!archivedView && (
-            <button
-              role="tab"
-              aria-selected={onPool}
-              onClick={() => setFilter("pool")}
-              className={clsx("inline-flex h-8 cursor-pointer items-center gap-1.5 rounded-control px-2.5 text-[13px] transition-colors", onPool ? "bg-ink text-card" : "text-ink-2 hover:bg-sunken hover:text-ink")}
-            >
-              等待合并
-              <span className={clsx("num text-[11px]", onPool ? "text-card/70" : "text-ink-3")}>{poolCount}</span>
-            </button>
-          )}
-          <button
-            role="tab"
-            aria-selected={archivedView}
-            onClick={() => {
-              setArchivedView(!archivedView);
-              setFilter("all");
-              setPicked(new Set());
-            }}
-            className={clsx("inline-flex h-8 cursor-pointer items-center gap-1.5 rounded-control px-2.5 text-[13px] transition-colors", archivedView ? "bg-ink text-card" : "text-ink-2 hover:bg-sunken hover:text-ink")}
-          >
-            <Archive className="size-3.5" aria-hidden />
-            已归档
-          </button>
-        </div>
+        <Tabs value={filter} onValueChange={(next) => setFilter(next as Filter)} className="min-w-0">
+          <TabsList size="sm" aria-label="按状态筛选" className="max-w-full justify-start overflow-x-auto">
+            {(["all", ...GROUP_ORDER, ...(!archivedView ? ["pool"] : [])] as Filter[]).map((g) => (
+              <TabsTab key={g} value={g} className="data-active:text-primary">
+                {g === "all" ? "全部" : g === "pool" ? "等待合并" : GROUP_LABEL[g]}
+                <span className="num text-xs text-muted-foreground">{g === "pool" ? poolCount : counts[g] ?? 0}</span>
+              </TabsTab>
+            ))}
+          </TabsList>
+        </Tabs>
+        <Button size="sm" variant="ghost" aria-pressed={archivedView} onClick={() => {
+          setArchivedView(!archivedView);
+          setFilter("all");
+          setPicked(new Set());
+        }}>
+          <Archive className="size-3.5" aria-hidden />已归档
+        </Button>
         <div className="ml-auto flex min-w-0 flex-wrap items-center gap-2">
           {projects.length > 1 && (
             <div className="w-40">
-              <Select aria-label="按项目筛选" value={project} onChange={(e) => setProject(e.target.value)}>
-                <option value="">全部项目</option>
-                {projects.map(([id, name]) => (
-                  <option key={id} value={id}>
-                    {name}
-                  </option>
-                ))}
-              </Select>
+              <Picker ariaLabel="按项目筛选" value={project} onChange={setProject}
+                options={[{ value: "", label: "全部项目" }, ...projects.map(([value, label]) => ({ value, label }))]} />
             </div>
           )}
           <div className="relative w-52">
-            <Search className="pointer-events-none absolute left-2.5 top-1/2 size-4 -translate-y-1/2 text-ink-3" aria-hidden />
-            <Input aria-label="搜索任务" className="pl-8" placeholder="搜索标题、项目、分支" value={query} onChange={(e) => setQuery(e.target.value)} />
+            <Search className="pointer-events-none absolute z-10 left-2.5 top-1/2 size-4 -translate-y-1/2 text-ink-3" aria-hidden />
+            <Input aria-label="搜索任务" className="[&_input]:pl-8" placeholder="搜索标题、项目、分支" value={query} onChange={(e) => setQuery(e.target.value)} />
           </div>
         </div>
       </div>
@@ -188,42 +157,37 @@ export default function TasksPage() {
         ) : shown.length === 0 ? (
           <EmptyState title="没有匹配的任务">换一个状态或清空搜索条件试试。</EmptyState>
         ) : (
-          <>
-            {!archivedView && <TaskActivity tasks={shown} />}
-            <ul className="divide-y divide-line">
-              {shown
-                .slice()
-                .sort((a, b) => {
-                  const groupOrder = GROUP_ORDER.indexOf(taskStageInfo(a).group) - GROUP_ORDER.indexOf(taskStageInfo(b).group);
-                  return groupOrder || Number(isTaskExecuting(b)) - Number(isTaskExecuting(a)) || b.updated_at - a.updated_at;
-                })
-                .map((t) => {
-                  return (
-                    <li key={t.id} className="flex items-center hover:bg-canvas/60">
-                      <label className="flex w-10 shrink-0 cursor-pointer items-center justify-center self-stretch">
-                        <input
-                          type="checkbox"
-                          aria-label={`选择：${t.title}`}
-                          disabled={!archivedView && !canArchive(t.stage)}
-                          title={archivedView || canArchive(t.stage) ? undefined : "只有已结束的任务可以归档"}
-                          checked={picked.has(t.id)}
-                          onChange={(e) =>
-                            setPicked((s) => {
-                              const n = new Set(s);
-                              if (e.target.checked) n.add(t.id);
-                              else n.delete(t.id);
-                              return n;
-                            })
-                          }
-                          className="size-4 cursor-pointer accent-ink disabled:cursor-not-allowed disabled:opacity-30"
-                        />
-                      </label>
-                      <TaskListRow task={t} showProject />
-                    </li>
-                  );
-                })}
-            </ul>
-          </>
+          <ul className="divide-y divide-line">
+            {shown
+              .slice()
+              .sort((a, b) => {
+                const groupOrder = GROUP_ORDER.indexOf(taskStageInfo(a).group) - GROUP_ORDER.indexOf(taskStageInfo(b).group);
+                return groupOrder || Number(isTaskExecuting(b)) - Number(isTaskExecuting(a)) || b.updated_at - a.updated_at;
+              })
+              .map((t) => {
+                return (
+                  <li key={t.id} className="flex items-center hover:bg-canvas/60">
+                    <div className="flex w-10 shrink-0 items-center justify-center self-stretch">
+                      <CheckboxControl
+                        aria-label={`选择：${t.title}`}
+                        disabled={!archivedView && !canArchive(t.stage)}
+                        title={archivedView || canArchive(t.stage) ? undefined : "只有已结束的任务可以归档"}
+                        checked={picked.has(t.id)}
+                        onCheckedChange={(checked) =>
+                          setPicked((s) => {
+                            const n = new Set(s);
+                            if (checked) n.add(t.id);
+                            else n.delete(t.id);
+                            return n;
+                          })
+                        }
+                      />
+                    </div>
+                    <TaskListRow task={t} showProject />
+                  </li>
+                );
+              })}
+          </ul>
         )}
       </Card>
       {error && data && <p className="mt-2 text-xs text-bad">刷新失败（{error.message}），正在显示上次的数据。</p>}

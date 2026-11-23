@@ -9,6 +9,7 @@ import { Dialog } from "@/components/ui/dialog.tsx";
 import { ApiError, apiPost, mutate, useApi } from "@/lib/client-api.ts";
 import { DeliveryCard } from "@/components/task/delivery-card.tsx";
 import { Pipeline } from "@/components/task/pipeline.tsx";
+import { Card as CossCard } from "@/components/coss/layout/card";
 import { TaskActions } from "@/components/task/task-actions.tsx";
 import { ReviewCard } from "@/components/task/review-card.tsx";
 import { TaskStatusPill } from "@/components/task-list/task-status-pill.tsx";
@@ -188,11 +189,7 @@ function TaskWorkspace({ id, children }: { id: string; children: ReactNode }) {
         <Button variant="ghost" size="sm" onClick={reload}>重新连接</Button>
       </div>}
       <div className="task-workspace grid min-w-0 gap-4 sm:gap-5">
-        <div className="task-workspace-status min-w-0">
-          {data.delivery && <DeliveryCard task={task} state={data.delivery.state} previousProduction={data.delivery.previousProduction} reload={reload} />}
-          {(!data.delivery || (!isDeliveryStage(task.stage) && task.stage !== "published")) && <ReviewCard task={task} progress={progress} checks={checks} reload={reload} />}
-        </div>
-        <section aria-label="任务内容与会话" className="task-workspace-main flex min-w-0 flex-col rounded-[14px] border border-line bg-card">
+        <CossCard render={<section />} aria-label="任务内容与会话" className="task-workspace-main min-w-0">
           <RouteTabs
             label="任务内容"
             variant="workspace"
@@ -200,6 +197,7 @@ function TaskWorkspace({ id, children }: { id: string; children: ReactNode }) {
             tabs={[
               { href: base, label: "会话", exact: true },
               { href: `${base}/feedback`, label: "反馈" },
+              ...(data.delivery ? [{ href: `${base}/delivery`, label: "交付报告" }] : []),
               { href: `${base}/plan`, label: "技术方案" },
               { href: `${base}/changes`, label: "变更", count: diffs.length },
               { href: `${base}/checks`, label: "检查", count: checks.length },
@@ -207,14 +205,19 @@ function TaskWorkspace({ id, children }: { id: string; children: ReactNode }) {
             ]}
           />
           <div key={path} className={path === base ? "flex min-h-0 min-w-0 flex-1 flex-col" : "min-h-0 min-w-0 flex-1 overflow-y-auto px-4 pb-5 sm:px-5"}>{children}</div>
-        </section>
+        </CossCard>
 
-        <aside className="task-workspace-details min-w-0 border-t border-line px-1 pb-2 pt-4 sm:px-0" aria-labelledby="execution-details">
+        <aside className="task-workspace-rail grid min-w-0 content-start gap-4" aria-label="任务状态与执行详情">
+          <div className="task-workspace-summary min-w-0 empty:hidden">
+            {data.delivery && <DeliveryCard task={task} state={data.delivery.state} previousProduction={data.delivery.previousProduction} reload={reload} />}
+            {(!data.delivery || (!isDeliveryStage(task.stage) && task.stage !== "published")) && <ReviewCard task={task} progress={progress} checks={checks} reload={reload} />}
+          </div>
+          <section className="task-workspace-details min-w-0 border-t border-line px-1 pb-2 pt-4" aria-labelledby="execution-details">
             <h2 id="execution-details" className="mb-3 text-sm font-semibold">执行详情</h2>
             <dl className="grid grid-cols-[minmax(0,1fr)] gap-2.5">
               <Fact label="仓库">{project?.github_repo ?? "—"}</Fact>
               {task.branch && <Fact label="分支">
-                <Button variant="ghost" size="sm" className="h-6 max-w-full gap-1 px-0 text-xs" title={`复制分支名：${task.branch}`} onClick={async () => {
+                <Button variant="ghost" size="sm" className="h-6 min-w-0 max-w-full gap-1 px-0 text-xs" title={`复制分支名：${task.branch}`} onClick={async () => {
                   try {
                     await navigator.clipboard.writeText(task.branch!);
                     toast("ok", "分支名已复制");
@@ -222,7 +225,7 @@ function TaskWorkspace({ id, children }: { id: string; children: ReactNode }) {
                     toast("error", "复制失败，请手动选中分支名复制");
                   }
                 }}>
-                  <span className="num truncate">{task.branch}</span><Copy className="size-3 shrink-0" aria-hidden />
+                  <span className="num min-w-0 truncate">{task.branch}</span><Copy className="size-3 shrink-0" aria-hidden />
                 </Button>
               </Fact>}
               {task.head_sha && <Fact label="提交"><span title={task.head_sha} className="num text-xs">{shortSha(task.head_sha)}</span></Fact>}
@@ -232,6 +235,7 @@ function TaskWorkspace({ id, children }: { id: string; children: ReactNode }) {
               <Fact label="创建于">{timeAgo(task.created_at)}</Fact>
               <Fact label="更新于">{timeAgo(task.updated_at)}</Fact>
             </dl>
+          </section>
         </aside>
       </div>
     </TaskProvider>

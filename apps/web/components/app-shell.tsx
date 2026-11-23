@@ -1,7 +1,7 @@
 "use client";
-import * as D from "@radix-ui/react-dialog";
+import { Sheet, SheetDescription, SheetPopup, SheetTitle, SheetTrigger } from "@/components/coss/overlays/sheet";
 import clsx from "clsx";
-import { Cloud, HardDrive, ListChecks, FolderGit2, LogOut, Menu, MonitorSmartphone, Plus, Settings, X } from "lucide-react";
+import { Cloud, HardDrive, ListChecks, FolderGit2, LayoutDashboard, LogOut, Menu, MonitorSmartphone, Plus, Settings } from "lucide-react";
 import Link from "next/link";
 import { usePathname } from "next/navigation";
 import { useState, type FormEvent, type ReactNode } from "react";
@@ -28,6 +28,7 @@ interface TaskLite {
 }
 
 const NAV = [
+  { href: "/overview", label: "总览", icon: LayoutDashboard },
   { href: "/", label: "任务", icon: ListChecks },
   { href: "/projects", label: "项目", icon: FolderGit2 },
   { href: "/machines", label: "机器", icon: MonitorSmartphone },
@@ -106,7 +107,7 @@ function Sidebar({ onNavigate }: { onNavigate?: () => void }) {
               href={href}
               onClick={onNavigate}
               aria-current={active ? "page" : undefined}
-              className={clsx("flex h-9 items-center gap-2.5 rounded-control px-2.5 text-sm transition-colors", active ? "bg-ink text-card" : "text-ink-2 hover:bg-sunken hover:text-ink")}
+              className={clsx("flex h-9 items-center gap-2.5 rounded-lg px-2.5 text-sm transition-colors", active ? "bg-sidebar-accent font-semibold text-sidebar-accent-foreground" : "text-sidebar-foreground hover:bg-sidebar-accent hover:text-sidebar-accent-foreground")}
             >
               <Icon className="size-4" aria-hidden />
               {label}
@@ -125,10 +126,10 @@ function Sidebar({ onNavigate }: { onNavigate?: () => void }) {
           </span>
         </div>
         {status.data?.user && <div className="truncate px-1 text-xs text-ink-2" title={status.data.user.email}>{status.data.user.email}</div>}
-        <button onClick={logout} className="flex h-8 cursor-pointer items-center gap-2 rounded-control px-1 text-ink-2 hover:text-ink">
+        <Button onClick={logout} variant="ghost" size="sm" className="justify-start px-1.5 text-muted-foreground">
           <LogOut className="size-4" aria-hidden />
           退出登录
-        </button>
+        </Button>
       </div>
     </div>
   );
@@ -142,27 +143,21 @@ export function AppShell({ children }: { children: ReactNode }) {
   return (
     <ToastProvider>
       <div className={clsx("min-h-dvh lg:grid lg:grid-cols-[232px_1fr]", taskDetail && "task-shell")}>
-        <aside className="sticky top-0 hidden h-dvh border-r border-line bg-card lg:block">
+        <aside className="sticky top-0 hidden h-dvh border-r border-sidebar-border bg-sidebar lg:block">
           <Sidebar />
         </aside>
 
         <div className="sticky top-0 z-30 flex h-12 items-center gap-2 border-b border-line bg-card px-3 lg:hidden">
-          <D.Root open={open} onOpenChange={setOpen}>
-            <D.Trigger className="grid size-8 cursor-pointer place-items-center rounded-control hover:bg-sunken" aria-label="打开菜单">
+          <Sheet open={open} onOpenChange={setOpen}>
+            <SheetTrigger render={<Button variant="ghost" size="sm" aria-label="打开菜单" className="size-8 px-0" />}>
               <Menu className="size-5" />
-            </D.Trigger>
-            <D.Portal>
-              <D.Overlay className="fixed inset-0 z-40 bg-ink/40" />
-              <D.Content className="fixed inset-y-0 left-0 z-50 w-64 border-r border-line bg-card shadow-pop">
-                <D.Title className="sr-only">导航</D.Title>
-                <D.Description className="sr-only">页面导航</D.Description>
-                <D.Close className="absolute right-2 top-3 grid size-7 cursor-pointer place-items-center rounded-control text-ink-2 hover:bg-sunken" aria-label="关闭菜单">
-                  <X className="size-4" />
-                </D.Close>
-                <Sidebar onNavigate={() => setOpen(false)} />
-              </D.Content>
-            </D.Portal>
-          </D.Root>
+            </SheetTrigger>
+            <SheetPopup side="left" className="max-w-64 bg-sidebar" closeProps={{ "aria-label": "关闭菜单", className: "absolute end-2 top-3" }}>
+              <SheetTitle className="sr-only">导航</SheetTitle>
+              <SheetDescription className="sr-only">页面导航</SheetDescription>
+              <Sidebar onNavigate={() => setOpen(false)} />
+            </SheetPopup>
+          </Sheet>
           <Brand />
         </div>
 

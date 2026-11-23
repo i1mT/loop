@@ -350,6 +350,7 @@ export function Conversation({ task, events, pending, activity, reload, hasMore,
           </div>}
           <form className="rounded-xl border border-line-strong bg-card transition-colors focus-within:border-ink-3 focus-within:ring-1 focus-within:ring-ink-3/20" onSubmit={(e) => { e.preventDefault(); void send(); }}>
             <Textarea
+              unstyled
               aria-label="给智能体的消息"
               aria-describedby={hint || sendError ? "task-reply-feedback" : undefined}
               value={text}
@@ -358,7 +359,7 @@ export function Conversation({ task, events, pending, activity, reload, hasMore,
                 if (e.key === "Enter" && (e.metaKey || e.ctrlKey) && !e.nativeEvent.isComposing) { e.preventDefault(); void send(); }
               }}
               rows={1}
-              className="block max-h-[min(24dvh,8rem)] min-h-11! resize-none! rounded-none border-0 bg-transparent px-3.5 pt-2.5 pb-1.5 [field-sizing:content]"
+              className="block [&_textarea]:max-h-[min(24dvh,8rem)] [&_textarea]:min-h-11! [&_textarea]:resize-none [&_textarea]:px-3.5 [&_textarea]:pt-2.5 [&_textarea]:pb-1.5"
               placeholder={activity?.waiting ? "回复智能体…" : "给智能体发消息…"}
             />
             <div className="flex items-center gap-2 px-2 pb-2 pl-3.5">

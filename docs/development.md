@@ -51,6 +51,7 @@ pnpm install --frozen-lockfile
 ## 改造计划
 
 - [dev 预览与 main 生产交付](plans/2026-11-20/dev-main-delivery/AGENTS.md)
+- [coss/ui 迁移](plans/2026-11-23/coss-ui/AGENTS.md)
 
 ## 单仓库开发
 

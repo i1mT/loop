@@ -1,45 +1,63 @@
-import clsx from "clsx";
+import { Activity, Monitor, Workflow } from "lucide-react";
+import Link from "next/link";
 import { AgentName } from "@/components/agent/agent-icon.tsx";
-import { isTaskExecuting, taskStageInfo } from "@/lib/status.ts";
+import { Card } from "@/components/coss/layout/card";
+import { listedTaskStageInfo, taskPhase } from "@/lib/status.ts";
 import type { TaskItem } from "@/lib/types.ts";
+import { TaskStatusPill } from "./task-status-pill.tsx";
 
-export function TaskActivity({ tasks }: { tasks: TaskItem[] }) {
-  const agents = new Map<string, number>();
-  let executing = 0;
-  let waiting = 0;
-  let needsReview = 0;
-  for (const task of tasks) {
-    const { group } = taskStageInfo(task);
-    if (isTaskExecuting(task)) {
-      executing++;
-      agents.set(task.agent, (agents.get(task.agent) ?? 0) + 1);
-    } else if (group === "active") {
-      waiting++;
-    } else if (group === "attention" || group === "review") {
-      needsReview++;
-    }
+export function TaskActivity({ activeTasks }: { activeTasks: TaskItem[] }) {
+  const groups = new Map<string, TaskItem[]>();
+  for (const task of activeTasks) {
+    const worker = task.deployment_pending ? "pipeline" : task.agent;
+    const assigned = groups.get(worker) ?? [];
+    assigned.push(task);
+    groups.set(worker, assigned);
   }
+
   return (
-    <div aria-label="任务执行概况" role="group" className="flex flex-wrap items-center gap-x-5 gap-y-2 border-b border-line bg-canvas/60 px-4 py-3 text-xs">
-      <div className="flex flex-wrap items-center gap-x-4 gap-y-2">
-        <span className={clsx("inline-flex items-center gap-1.5", executing ? "font-semibold text-[#a63a10]" : "text-ink-2")}>
-          <span className="inline-flex h-4 items-center gap-0.5" aria-hidden>
-            {[0, 1, 2].map((i) => <span key={i} className={clsx("h-2.5 w-0.5 rounded-full bg-current", executing && "motion-safe:animate-[task-activity-beat_1.1s_ease-in-out_infinite]")} style={{ animationDelay: `${i * -0.18}s` }} />)}
-          </span>
-          <span key={executing} className="num task-count-change">{executing}</span> 正在执行
-        </span>
-        <span className="text-ink-2"><span className="num">{waiting}</span> 等待执行</span>
-        <span className="text-ink-2"><span className="num">{needsReview}</span> 待处理</span>
-      </div>
-      {agents.size > 0 && <ul aria-label="智能体正在执行的任务数" className="flex flex-wrap gap-1.5">
-        {[...agents].sort(([a, ac], [b, bc]) => bc - ac || a.localeCompare(b)).map(([kind, count]) => (
-          <li key={kind} className="inline-flex items-center gap-1.5 rounded-full border border-line bg-card px-2 py-0.5">
-            <AgentName kind={kind} size={14} />
-            <span key={count} className="num task-count-change text-ink-2">{count}</span>
-            <span className="task-agent-beacon" aria-hidden />
-          </li>
-        ))}
-      </ul>}
-    </div>
+    <section aria-labelledby="overview-execution" className="min-w-0">
+      <h2 id="overview-execution" className="mb-3 flex items-center gap-2 text-sm font-semibold">
+        <Activity aria-hidden className="size-4 text-primary" />执行现场
+      </h2>
+      {groups.size ? (
+        <ul aria-label="正在执行的任务" className="grid gap-3 sm:grid-cols-2 xl:grid-cols-3">
+          {[...groups].sort(([a], [b]) => a.localeCompare(b)).map(([worker, assigned]) => (
+            <Card key={worker} render={<li />} className="min-w-0 px-4 py-3">
+              <h3 className="mb-1 flex items-center gap-2 text-[13px] font-semibold">
+                {worker === "pipeline" ? (
+                  <span className="inline-flex items-center gap-1.5"><Workflow aria-hidden className="size-3.5" />部署流水线</span>
+                ) : <AgentName kind={worker} size={15} />}
+                <span className="num ml-auto text-xs text-muted-foreground" aria-label={`${assigned.length} 个任务`}>{assigned.length}</span>
+                <span className="task-worker-meter" aria-hidden><i /><i /><i /></span>
+              </h3>
+              <ul className="divide-y divide-line">
+                {assigned.slice(0, 3).map((task) => {
+                  const info = listedTaskStageInfo(task);
+                  const phase = taskPhase(task.stage, task.plan_phase);
+                  return (
+                    <li key={task.id}>
+                      <Link href={`/tasks/${task.id}`} title={task.title} className="group -mx-1 grid min-w-0 grid-cols-[minmax(0,1fr)_auto] items-center gap-x-2 rounded-md px-1 py-2 hover:bg-accent">
+                        <span className="min-w-0">
+                          <span className="block truncate text-[13px] font-medium group-hover:underline">{task.title}</span>
+                          <span className="mt-0.5 flex min-w-0 items-center gap-1.5 text-[11px] text-muted-foreground">
+                            {worker !== "pipeline" && task.machine_name && <>
+                              <Monitor className="size-3 shrink-0" aria-hidden /><span className="truncate">{task.machine_name}</span><span aria-hidden>·</span>
+                            </>}
+                            <span className="truncate">{task.project_name}</span>
+                          </span>
+                        </span>
+                        <TaskStatusPill key={info.label} info={info} phase={phase} running />
+                      </Link>
+                    </li>
+                  );
+                })}
+              </ul>
+              {assigned.length > 3 && <Link href="/" className="mt-1 self-start text-xs text-muted-foreground hover:underline">另有 {assigned.length - 3} 个任务正在执行</Link>}
+            </Card>
+          ))}
+        </ul>
+      ) : <p className="py-2 text-sm text-muted-foreground">当前没有任务正在执行</p>}
+    </section>
   );
 }

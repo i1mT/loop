@@ -2,7 +2,7 @@
 import { useState, type FormEvent } from "react";
 import { Button } from "@/components/ui/button.tsx";
 import { Dialog } from "@/components/ui/dialog.tsx";
-import { Field, Input } from "@/components/ui/field.tsx";
+import { CheckboxControl, Field, Input } from "@/components/ui/field.tsx";
 import { Card } from "@/components/ui/page-header.tsx";
 import { EmptyState, InlineError, Skeleton } from "@/components/ui/states.tsx";
 import { useToast } from "@/components/ui/toast.tsx";
@@ -112,10 +112,9 @@ function CreateAccountDialog({ open, spaces, onOpenChange }: { open: boolean; sp
           <legend className="text-[13px] font-medium">可以进入的空间</legend>
           {spaces.map((space) => (
             <label key={space.id} className="flex items-center gap-2 text-sm">
-              <input
-                type="checkbox"
+              <CheckboxControl
                 checked={spaceIds.includes(space.id)}
-                onChange={(e) => setSpaceIds((ids) => (e.target.checked ? [...ids, space.id] : ids.filter((x) => x !== space.id)))}
+                onCheckedChange={(checked) => setSpaceIds((ids) => (checked ? [...ids, space.id] : ids.filter((x) => x !== space.id)))}
               />
               {space.name}
             </label>
@@ -160,10 +159,9 @@ function AssignDialog({ account, spaces, onOpenChange }: { account: Account; spa
         <fieldset className="grid gap-1.5">
           {spaces.map((space) => (
             <label key={space.id} className="flex items-center gap-2 text-sm">
-              <input
-                type="checkbox"
+              <CheckboxControl
                 checked={spaceIds.includes(space.id)}
-                onChange={(e) => setSpaceIds((ids) => (e.target.checked ? [...ids, space.id] : ids.filter((x) => x !== space.id)))}
+                onCheckedChange={(checked) => setSpaceIds((ids) => (checked ? [...ids, space.id] : ids.filter((x) => x !== space.id)))}
               />
               {space.name}
             </label>
