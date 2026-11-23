@@ -69,6 +69,10 @@ test("预览失败修复后重新合入 dev，通过才准备生产 PR", async (
   forge.runs.set(`dev:${previewMerge}`, { ...success, status: "failed", attempt: "3" });
   const exhausted = await run("preview_deploy", { previewMerge, ...sentAgain.state });
   assert.match(exhausted.error ?? "", /自动重跑 2 次/);
+  forge.failure = { ...forge.failure, kind: "blocked", logs: `${"部署准备中\n".repeat(900)}关键失败：镜像拉取被拒绝` };
+  const blocked = await run("preview_deploy", { previewMerge });
+  assert.match(blocked.error ?? "", /镜像拉取被拒绝$/);
+  assert.ok(blocked.error && blocked.error.length <= 3000, "真正的失败原因不会被网关截掉");
   forge.failure = { ...forge.failure, kind: "code", logs: "error TS2304: Cannot find name" };
   const codeFailure = await run("preview_deploy", { previewMerge });
   assert.equal(codeFailure.next, "running");

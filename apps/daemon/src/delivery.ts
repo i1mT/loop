@@ -270,7 +270,9 @@ async function recoverPipeline(ctx: DeliveryContext, query: PipelineQuery, run: 
   const environment = branch === "dev" ? "preview" : "production";
   const history = ctx.state.recovery ?? [];
   const block = (reason: string): DeliveryStep => ({
-    next: stage, state: { ...state, recovery: [...history, { environment, sha: query.sha, runId: run.id, action: "blocked", reason }] }, error: reason,
+    next: stage,
+    state: { ...state, recovery: [...history, { environment, sha: query.sha, runId: run.id, action: "blocked", reason }] },
+    error: reason.length <= 3000 ? reason : `${reason.split("\n", 3).join("\n").slice(0, 750)}\n…\n${reason.slice(-2200)}`,
   });
   const input = { ...query, id: run.id };
   if (!forge.pipelineFailure) return block("无法读取此流水线的失败步骤，请查看流水线日志。");

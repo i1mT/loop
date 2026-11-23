@@ -537,9 +537,15 @@ function finishedRun(result: string | null): DeploymentRun["status"] {
 }
 
 function describePipelineFailure(retryKey: string, reason: string, output: string, runnerFailure: boolean): PipelineFailure {
-  const logs = output.replace(/\x1b\[[0-9;]*[A-Za-z]/g, "").trim().slice(-7000);
-  const blocked = /permission denied|access denied|unauthorized|authentication failed|invalid (?:token|credentials)|(?:secret|credential).*(?:missing|not set|required)|(?:missing|required).*(?:secret|credential)/i.test(logs);
-  const transient = runnerFailure || /ECONNRESET|EAI_AGAIN|ETIMEDOUT|temporary failure in name resolution|HTTP (?:429|502|503|504)|runner(?: system)? failure/i.test(logs);
+  const logs = output.replace(/\x1b\[[0-9;]*[A-Za-z]/g, "")
+    .replace(/^\d{4}-\d{2}-\d{2}T\S+\s+\d{2}[OE][O+]? /gm, "")
+    .replace(/^(.*Downloading artifacts from coordinator.*\btoken=)\S+/gm, "$1[已隐藏]")
+    .trim().slice(-7000);
+  const blocked = /permission denied|access denied|unauthorized|authentication failed|invalid (?:token|credentials)|(?:secret|credential).*(?:missing|not set|required)|(?:missing|required).*(?:secret|credential)|ProgressDeadlineExceeded|exceeded its progress deadline|ImagePullBackOff|ErrImagePull|FailedScheduling|Unschedulable/i.test(logs);
+  // Kubernetes 客户端等待超时可能只是 rollout 尚未完成，沿用已有的限次重跑。
+  const rolloutTimeout = /(?:kubectl rollout|Waiting for deployment .* rollout to finish)/i.test(logs)
+    && /timed out waiting for the condition/i.test(logs);
+  const transient = rolloutTimeout || runnerFailure || /ECONNRESET|EAI_AGAIN|ETIMEDOUT|temporary failure in name resolution|HTTP (?:429|502|503|504)|runner(?: system)? failure/i.test(logs);
   const code = /(?:tests? (?:failed|failures?)|assertionerror|typeerror:|syntaxerror:|error TS\d+|failed to compile|compilation failed|lint(?:ing)? failed|\bFAIL\s+\S+|\d+ failed\b)/i.test(logs);
   return {
     retryKey, reason: (reason || "读取不到失败步骤").slice(0, 600), logs,

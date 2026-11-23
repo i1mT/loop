@@ -255,3 +255,31 @@ test("GitLab 获取失败任务和日志，runner 故障可重跑", async () => 
   await forge.retryPipeline(query);
   assert.deepEqual(requests.at(-1), ["POST", "/api/v4/projects/example%2Fdemo/pipelines/42/retry"]);
 });
+
+test("部署日志区分 rollout 等待超时、环境阻塞和代码错误", async () => {
+  const rollout = [
+    '2026-01-01T12:00:00Z 01O Downloading artifacts from coordinator... ok status=200 token=fixture-token',
+    '2026-01-01T12:00:00Z 01O preview-ready abc1234',
+    '2026-01-01T12:03:10Z 01E kubectl rollout 失败：Waiting for deployment "preview-worker" rollout to finish: 0 out of 1 new replicas have been updated...',
+    '2026-01-01T12:03:10Z 01E error: timed out waiting for the condition',
+    '2026-01-01T12:03:10Z 00O ERROR: Job failed: exit status 1',
+  ].join('\n');
+  let trace = rollout;
+  const forge = new GitLabForge({ host: 'git.example.com', token: 'fixture', fetchImpl: async (url) => (
+    new URL(url.toString()).pathname.endsWith('/trace') ? new Response(trace)
+      : Response.json([{ id: 7, name: 'preview', failure_reason: 'script_failure' }])
+  ) });
+  const query = { id: '42', githubRepo: 'example/demo', branch: 'dev', sha: 'a'.repeat(40), workflow: '', cwd: '.' };
+  const failure = await forge.pipelineFailure(query);
+  assert.equal(failure.kind, 'transient');
+  assert.match(failure.logs, /^error: timed out waiting for the condition$/m);
+  assert.doesNotMatch(failure.logs, /fixture-token/);
+  for (const evidence of ['Error from server (Forbidden): permission denied', 'ImagePullBackOff', 'ProgressDeadlineExceeded']) {
+    trace = `${rollout}\n${evidence}`;
+    assert.equal((await forge.pipelineFailure(query)).kind, 'blocked');
+  }
+  trace = 'error TS2304: Cannot find name.';
+  assert.equal((await forge.pipelineFailure(query)).kind, 'code');
+  trace = 'ERROR: Job failed: exit status 1';
+  assert.equal((await forge.pipelineFailure(query)).kind, 'blocked');
+});
