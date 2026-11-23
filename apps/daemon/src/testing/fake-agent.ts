@@ -6,7 +6,7 @@
 //   silent                    不输出任何内容就 end_turn（模拟被适配器吞掉的模型报错）
 //   其它                      回显
 import { execFileSync, spawn } from "node:child_process";
-import { existsSync, mkdirSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { randomUUID } from "node:crypto";
 import { Readable, Writable } from "node:stream";
@@ -57,6 +57,13 @@ async function ask(client: Client, sessionId: string, toolCall: Record<string, u
 
 async function runPrompt(sessionId: string, text: string, client: Client): Promise<{ stopReason: acp.StopReason }> {
   const cwd = cwds.get(sessionId) ?? process.cwd();
+
+  if (text.includes("fixture-read-project")) {
+    const value = readFileSync(join(cwd, "a.txt"), "utf8").trim();
+    const workingTreeOnly = existsSync(join(cwd, "draft.txt"));
+    await say(client, sessionId, `a.txt:1 ${value}。未提交草稿：${workingTreeOnly ? "有" : "无"}`);
+    return { stopReason: "end_turn" };
+  }
 
   if (text.startsWith("business-question")) {
     const server = servers.get(sessionId)?.find((entry) => entry.name === "loop-human");

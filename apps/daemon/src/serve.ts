@@ -15,6 +15,7 @@ import {
   continuationPrompt,
   type TechnicalPlanState,
 } from "./technical-plan/contract.ts";
+import { investigateProject, type ProjectInquiry } from "./project-inquiry.ts";
 import { LoopDaemon } from "./daemon.ts";
 import type { AgentSpec } from "./acp/agent-conn.ts";
 import {
@@ -295,6 +296,7 @@ export async function serve(opts: ServeOptions): Promise<(() => Promise<void>) |
   };
   const beatTimer = setInterval(() => void beat(), 15_000);
   opts.signal?.addEventListener("abort", () => clearInterval(beatTimer));
+  let inquiryJob: Promise<void> | undefined;
   let nextUpdateCheck = 0;
   let checkingUpdate = false;
   let restart: (() => Promise<void>) | null = null;
@@ -364,6 +366,7 @@ export async function serve(opts: ServeOptions): Promise<(() => Promise<void>) |
         const r = await gw.call<{
           ok: boolean;
           claim: null | Claim;
+          inquiry?: ProjectInquiry;
           probe?: string[];
           publicUrl?: string | null;
           recommendedVersion?: string;
@@ -371,6 +374,7 @@ export async function serve(opts: ServeOptions): Promise<(() => Promise<void>) |
           daemonId: opts.daemonId,
           version: LOOPD_VERSION,
           capabilities: { ...DAEMON_CAPABILITIES, previewRepair: true },
+          acceptInquiry: !inquiryJob && running() < concurrency,
           delivering: [...publishing.values()].filter((p) => !p.done).map((p) => p.taskId),
           holding: [
             ...[...active.values()].filter((a) => !a.lost).map((a) => a.taskId),
@@ -393,9 +397,21 @@ export async function serve(opts: ServeOptions): Promise<(() => Promise<void>) |
           void probeAgents(r.data.probe);
         if (c && (!c.task.sessionId || !retiring.has(c.task.sessionId))) {
           if (c.task.job === "publish" || c.task.job === "delivery") startPublish(ctx, c);
-          else if (running() < concurrency || c.task.reattach)
+          else if (running() + Number(!!inquiryJob) < concurrency || c.task.reattach)
             await startOrReattach(ctx, c);
           // 工作位已满且是新任务：不处理，租约会过期后由网关重新排队
+        }
+        const inquiry = r.status === 200 ? r.data.inquiry : undefined;
+        if (inquiry && !inquiryJob) {
+          inquiryJob = (async () => {
+            const result = await investigateProject(inquiry, d.spec(inquiry.agent), opts.signal);
+            if (opts.signal?.aborted) return;
+            const saved = await gw.call("POST", "/api/daemon/project-inquiries", {
+              daemonId: opts.daemonId, id: inquiry.id, leaseId: inquiry.leaseId, ...result,
+            });
+            if (saved.status !== 200 && saved.status !== 409) throw new Error("调查结果没有保存");
+          })().catch(() => log("项目代码调查中断，网关会在租约到期后重派"))
+            .finally(() => { inquiryJob = undefined; });
         }
       }
 
@@ -620,7 +636,7 @@ export async function serve(opts: ServeOptions): Promise<(() => Promise<void>) |
       log(`循环异常（将重试）：${(e as Error).message}`);
     }
     // 仅在没有正在执行的任务时交接。空闲且已回传提交的会话由新版接回原租约。
-    const settled = !retiring.size && !publishing.size && [...active].every(([sid, session]) =>
+    const settled = !inquiryJob && !retiring.size && !publishing.size && [...active].every(([sid, session]) =>
       session.lost || (!!session.reportedHead && d.store.getMeta(sid)?.state === "idle"));
     if (settled && !opts.signal?.aborted) {
       if (restart) break;
@@ -636,13 +652,14 @@ export async function serve(opts: ServeOptions): Promise<(() => Promise<void>) |
     const states = [...active.keys()].map(
       (sid) => d.store.getMeta(sid)?.state ?? "running",
     );
+    if (inquiryJob) states.push("running");
     await sleep(
       opts.tickMs ?? nextTickMs(states, publishing.size > 0),
       opts.signal,
     );
   }
   clearInterval(beatTimer);
-  await d.close();
+  await Promise.all([d.close(), inquiryJob]);
   return restart ?? undefined;
 }
 

@@ -58,9 +58,10 @@ test("无任务时也能发现旧版 daemon，升级后心跳更新页面版本"
   await hello(d, { machineId: A, name: "家里的电脑", version: "0.3.1", agents });
   assert.equal(await claim(A, [], true, true), null);
   assert.equal((await machine()).updateVersion, RECOMMENDED_DAEMON_VERSION);
-  assert.deepEqual((await machine()).missingCapabilities, []);
-  assert.equal(await claim(A, [], true, true, [], `${RECOMMENDED_DAEMON_VERSION}-abcdef1`), null);
+  assert.deepEqual((await machine()).missingCapabilities, ["projectInquiry"]);
+  assert.equal(await claim(A, [], true, true, [], `${RECOMMENDED_DAEMON_VERSION}-abcdef1`, false, true), null);
   assert.equal((await machine()).updateVersion, null);
+  assert.deepEqual((await machine()).missingCapabilities, []);
   const project = await createProject({ name: "版本心跳", machineId: A, agent: "grok", githubRepo: "example/heartbeat" });
   const task = await createTask({ projectId: project.id, title: "心跳任务" });
   const lease = (await claim(A))!;

@@ -1,5 +1,5 @@
 /** 网关按任务需要的能力决定是否派发，版本号用于定位安装包。 */
-export const DAEMON_CAPABILITIES = { technicalPlan: true, delivery: true } as const;
+export const DAEMON_CAPABILITIES = { technicalPlan: true, delivery: true, projectInquiry: true } as const;
 export type DaemonCapability = keyof typeof DAEMON_CAPABILITIES;
 export type DaemonCapabilities = Partial<Record<DaemonCapability, boolean>>;
 

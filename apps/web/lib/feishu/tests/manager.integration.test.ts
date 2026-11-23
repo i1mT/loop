@@ -10,6 +10,7 @@ import { Db } from "../../pg.ts";
 import { setTaskPaused } from "../../task-conversation.ts";
 import { createProject, createTask } from "../../tasks.ts";
 import { saveBinding } from "../bindings.ts";
+import { claimProjectInquiry, finishProjectInquiry } from "../manager/inquiries.ts";
 import { scanDailySummaries } from "../manager/preferences.ts";
 import { enqueue } from "../jobs/store.ts";
 import { processFeishuCallbackJob, processFeishuJobs } from "../jobs/runner.ts";
@@ -154,6 +155,26 @@ test("飞书经理消费原会话选项题，并逐项拒绝已变化的审核",
     process.env.LOOP_MANAGER_MODEL = "example-model";
     process.env.LOOP_MANAGER_BASE_URL = "http://127.0.0.1:" + modelPort + "/v1";
     try {
+      await db.prepare("UPDATE project_machines SET local_path=? WHERE project_id=? AND machine_id=?")
+        .bind("/example/checkout/orders", project.id, machine).run();
+      await db.prepare("UPDATE machines SET capabilities=?::jsonb WHERE id=?")
+        .bind(JSON.stringify({ projectInquiry: true }), machine).run();
+      modelReply = { intent: "investigate", projectId: project.id, question: "在哪里解析 CSV 导出列？" };
+      await send("inquiry", "订单项目在哪里解析 CSV 导出列？");
+      assert.ok(calls.some(call => call.body.content?.includes("这个项目的 agent")));
+      assert.equal(await claimProjectInquiry(db, "another-machine"), null);
+      const inquiry = await claimProjectInquiry(db, machine) as { id: string; leaseId: string; repoPath: string; agent: string; question: string } | null;
+      assert.ok(inquiry);
+      assert.equal(inquiry.repoPath, "/example/checkout/orders");
+      assert.equal(inquiry.agent, "grok");
+      assert.equal(inquiry.question, "在哪里解析 CSV 导出列？");
+      assert.equal(await claimProjectInquiry(db, machine), null);
+      const result = { id: inquiry.id, daemonId: machine, leaseId: inquiry.leaseId, answer: "src/export.ts:24 定义了 CSV 列。", commitSha: "c".repeat(40) };
+      assert.equal(await finishProjectInquiry(db, { ...result, leaseId: "expired-lease" }), false);
+      assert.equal(await finishProjectInquiry(db, result), true);
+      assert.equal(await finishProjectInquiry(db, result), false);
+      await drain();
+      assert.equal(calls.filter(call => call.url.endsWith("/inquiry/reply") && call.body.content?.includes("src/export.ts:24")).length, 1);
       modelReply = { intent: "chat", reply: "要看导出速度，还是文件格式？" };
       const chatKey = await queueMessage("chat", "导出体验我想重新聊聊");
       onModelRequest = () => {

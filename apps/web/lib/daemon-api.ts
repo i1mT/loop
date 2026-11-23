@@ -43,6 +43,7 @@ export async function claim(
   delivering: string[] = [],
   version?: string,
   supportsPreviewRepair = false,
+  supportsProjectInquiry = false,
 ): Promise<{
   task: Record<string, unknown>;
   leaseId: string;
@@ -50,7 +51,7 @@ export async function claim(
 } | null> {
   const db = await getDb();
   const t = now();
-  const capabilities = { technicalPlan: supportsTechnicalPlan, delivery: supportsDelivery };
+  const capabilities = { technicalPlan: supportsTechnicalPlan, delivery: supportsDelivery, ...(supportsProjectInquiry ? { projectInquiry: true } : {}) };
   // 新版可重跑因旧版未识别测试结论而停住的预览测试。
   const legacyPreviewFailure = supportsPreviewRepair
     ? ` OR (t.stage='preview_test' AND t.error='智能体没有返回明确的测试通过结果' AND d.state->>'previewSha' IS NOT NULL)`

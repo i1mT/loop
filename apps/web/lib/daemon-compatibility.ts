@@ -14,6 +14,7 @@ const requirements: Record<DaemonCapability, { task: string; project: string }> 
     task: "EXISTS (SELECT 1 FROM task_plan_rounds r WHERE r.task_id=t.id AND r.round=t.round)",
     project: "p.delivery_settings IS NOT NULL OR EXISTS (SELECT 1 FROM space_feishu_bindings f WHERE f.space_id=p.space_id AND f.enabled=1)",
   },
+  projectInquiry: { task: "FALSE", project: "FALSE" },
   delivery: {
     task: "EXISTS (SELECT 1 FROM task_delivery d WHERE d.task_id=t.id AND d.round=t.round)",
     project: "p.delivery_settings IS NOT NULL",

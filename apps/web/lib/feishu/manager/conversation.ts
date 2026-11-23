@@ -4,6 +4,7 @@ import type { Job } from "../jobs/store.ts";
 import { enqueueReply } from "../jobs/store.ts";
 import { listHumanQuestions, type HumanQuestion } from "../../human-questions.ts";
 import { projectAccessSql } from "../../routing/access.ts";
+import { projectInquiryContext, queueProjectInquiry } from "./inquiries.ts";
 import { saveNotificationPreference } from "./preferences.ts";
 import { parseManagerCommand, understandManagerMessage, type ManagerCommand } from "./model.ts";
 import { approvalSelection, approveReview, managerTasks, publishedVersions, readManagerTaskHistory, reviewItems, reviewText, splitReviewInstruction, taskLine, type ManagerScope, type ReviewItem } from "./tasks.ts";
@@ -106,6 +107,13 @@ async function executeCommand(input: TurnInput, scope: ManagerScope, command: Ma
   const { db, binding, job, userId, chatId, messageId, group, text, origin } = input;
   if (command && "projectId" in command && command.projectId && !scope.projectId && projectIds.has(command.projectId)) scope.projectId = command.projectId;
   switch (command?.intent) {
+    case "investigate": {
+      const projectId = command.projectId ?? scope.projectId ?? (projectIds.size === 1 ? [...projectIds][0] : undefined);
+      if (!projectId || !projectIds.has(projectId) || (group && scope.projectId !== projectId)) {
+        return { reply: "这是个需要看代码的问题。请告诉我你在说哪个项目。" };
+      }
+      return { reply: await queueProjectInquiry(input, projectId, command.question) };
+    }
     case "reviews": {
       const review = await reviewItems(db, scope);
       const reply = review.length ? review.map((item, index) => (index + 1) + ". " + reviewText(item, origin)).join("\n\n") +
@@ -219,7 +227,8 @@ export async function managerTurn(input: TurnInput): Promise<void> {
         LEFT JOIN space_machines sm ON sm.space_id=p.space_id AND sm.machine_id=m.id
         WHERE p.space_id=? AND ma.acp=1 AND ma.installed=1 AND (sm.shared=1 OR (NOT ? AND m.owner_user_id=?))`)
         .bind(scope.spaceId, group, userId).all<{ kind: string }>()).results.map(agent => agent.kind);
-      command = await understandManagerMessage({ currentMessage: text, quotedMaterial: input.material, projects, agents,
+      const codeContext = await projectInquiryContext(db, { bindingId: binding.id, chatId, topic, userId, projectId: scope.projectId });
+      command = await understandManagerMessage({ currentMessage: text, quotedMaterial: input.material, projects, agents, codeContext,
         tasks: tasks.map(task => ({ id: task.id, summary: taskLine(task), round: task.round, productionSha: task.productionSha })),
         history: previous.slice(0, 6).reverse().map(turn => ({ user: turn.message.slice(0, 2000), loop: turn.reply.slice(0, 2500) })),
       });

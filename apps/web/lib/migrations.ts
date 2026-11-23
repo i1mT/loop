@@ -267,6 +267,16 @@ export const MIGRATIONS: string[][] = [
       chat_id TEXT NOT NULL, message_id TEXT NOT NULL, in_thread BOOLEAN NOT NULL,
       fulfilled_at BIGINT, PRIMARY KEY(binding_id,task_id,round,user_id))`,
   ],
+  [
+    `CREATE TABLE IF NOT EXISTS feishu_project_inquiries (
+      turn_id TEXT PRIMARY KEY REFERENCES feishu_manager_turns(id) ON DELETE CASCADE,
+      project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+      machine_id TEXT NOT NULL, repo_path TEXT NOT NULL, agent TEXT NOT NULL, model TEXT, effort TEXT,
+      question TEXT NOT NULL, source_message_id TEXT NOT NULL, in_thread BOOLEAN NOT NULL,
+      created_at BIGINT NOT NULL, lease_id TEXT, lease_until BIGINT NOT NULL DEFAULT 0,
+      answer TEXT, commit_sha TEXT, finished_at BIGINT)`,
+    `CREATE INDEX IF NOT EXISTS feishu_inquiry_pending ON feishu_project_inquiries(machine_id,created_at) WHERE finished_at IS NULL`,
+  ],
 ];
 
 

@@ -1,6 +1,7 @@
 import { rawEnv } from "#loop-runtime-env";
 
 export type ManagerCommand =
+  | { intent: "investigate"; projectId?: string; question: string }
   | { intent: "release"; sha?: string; projectId?: string }
   | { intent: "original" | "decision_history"; taskId: string }
   | { intent: "notifications"; mode: "all" | "focus" | "daily"; hour?: number; projectId?: string }
@@ -14,6 +15,9 @@ export function parseManagerCommand(value: unknown): ManagerCommand | null {
   const data = value as Record<string, unknown>;
   const text = (value: unknown, max: number) => typeof value === "string" && !!value.trim() && value.length <= max;
   switch (data.intent) {
+    case "investigate":
+      return text(data.question, 8000) ? { intent: "investigate", question: data.question as string,
+        projectId: text(data.projectId, 150) ? data.projectId as string : undefined } : null;
     case "release":
       return { intent: "release", sha: typeof data.sha === "string" && /^[a-f0-9]{7,64}$/i.test(data.sha) ? data.sha : undefined,
         projectId: text(data.projectId, 150) ? data.projectId as string : undefined };
@@ -43,6 +47,7 @@ export function parseManagerCommand(value: unknown): ManagerCommand | null {
 
 const WORKERS_MODEL = "@cf/qwen/qwen3-30b-a3b-fp8";
 const instructions = "你是 Loop 团队经理。根据当前用户的新消息和提供的记录，返回一个 JSON 对象。\n" +
+  "investigate: {intent,question,projectId?} 用于需要查看项目代码的讨论，如定位实现、解释当前行为。使用提供的项目 ID，填入完整问题和必要线索。缺少现成依据时交给本地 agent 调查，不根据任务名称猜代码。\n" +
   "chat: {intent,reply} 用于讨论、解释或澄清。用户没有明确交办时先聊，保留附加图片链接。\n" +
   "create: {intent,tasks:[{projectId,title,body}]} 用于明确交办的新需求。只使用提供的项目 ID。并行交办拆成多个、每项自包含。有依赖时先排前置项，用 after 数组填写前置项的序号（从 0 开始）。用户指定智能体时用 agent 类型。\n" +
   "reply: {intent,taskId,text} 用于转达原话、补充或返工，保留条件。inspect 展开任务详情，watch 订阅这轮发布。urgent 和 normal 改优先级，cancel 取消，pause 暂停，resume 继续。taskId 不能推测。\n" +

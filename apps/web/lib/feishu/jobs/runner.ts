@@ -1,4 +1,5 @@
 import { scanDailySummaries } from "../manager/preferences.ts";
+import { scanProjectInquiryReplies } from "../manager/inquiries.ts";
 import { managerTurn } from "../manager/conversation.ts";
 import { scanQuestionFollowups, scanReleaseWatches } from "../manager/followup.ts";
 import { cardForUpdate, linkedUser, processQuestionAction, scanQuestionCards, type QuestionAction } from "./questions.ts";
@@ -16,6 +17,7 @@ export async function processFeishuJobs(
   limit = 20,
   fetchImpl?: typeof fetch,
 ): Promise<{ processed: number; failed: number; events: number }> {
+  await scanProjectInquiryReplies(db);
   await scanQuestionCards(db, origin);
   await scanQuestionFollowups(db);
   await scanReleaseWatches(db, origin);
