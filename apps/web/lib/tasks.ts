@@ -552,8 +552,8 @@ export async function restartTask(
       planReview: !!old.plan_review,
       batchEligible: !!old.batch_eligible,
       priority: old.priority,
-      agent: old.agent,
-      source: (old.source as "sdk" | "api" | "batch" | null) ?? undefined,
+      previewSlot: old.preview_slot,
+      source: (old.source as NewTaskInput["source"]) ?? undefined,
       sourceRef: old.source_ref
         ? {
             ...(JSON.parse(old.source_ref) as Record<string, unknown>),

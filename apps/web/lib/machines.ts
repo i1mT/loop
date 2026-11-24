@@ -133,7 +133,7 @@ export async function listMachines(db: Db, spaceId?: string, userId?: string | n
   ).results;
   const agents = (await db.prepare(`SELECT machine_id, kind, installed, version, acp, note, detected_at, models, efforts, models_at, probe_requested_at, probe_error, default_model, default_effort FROM machine_agents ORDER BY machine_id, kind`).all<Record<string, unknown>>()).results;
   const t = now();
-  return machines.map((m) => ({
+  return Promise.all(machines.map(async (m) => ({
     id: m.id,
     name: m.name,
     os: m.os,
@@ -145,7 +145,7 @@ export async function listMachines(db: Db, spaceId?: string, userId?: string | n
     shared: !!m.shared,
     legacyAuth: !!m.legacy_auth,
     missingCapabilities: missingDaemonCapabilities(m.capabilities),
-    updateVersion: daemonUpdateVersion(m.version),
+    updateVersion: await daemonUpdateVersion(m.version, m.os),
     agents: agents
       .filter((a) => a.machine_id === m.id)
       .map((a) => ({
@@ -163,7 +163,7 @@ export async function listMachines(db: Db, spaceId?: string, userId?: string | n
         defaultModel: (a.default_model as string | null) ?? null,
         defaultEffort: (a.default_effort as string | null) ?? null,
       })),
-  }));
+  })));
 }
 
 /**

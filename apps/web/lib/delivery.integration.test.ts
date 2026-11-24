@@ -133,7 +133,15 @@ test("共享流水线同一失败只允许一次重跑，阻塞任务可在新�
       await db.prepare("UPDATE task_delivery SET state=?::jsonb WHERE task_id=? AND round=1")
         .bind(JSON.stringify({ productionSha: sha, productionRun: run }), task.id).run();
     }
-    assert.equal(await claim(machineId, [], true, true), null);
+    assert.equal(await claim(machineId, [], true, true, [], "0.4.3-abcdef1", false, true), null);
+    await db.prepare("UPDATE machines SET os='darwin' WHERE id=?").bind(machineId).run();
+    const update = await taskDaemonUpdate(db, tasks[0].id, async (os, version) => {
+      assert.equal(os, "darwin");
+      assert.equal(version, "0.4.3-abcdef1");
+      return "0.4.3-abcdef2";
+    });
+    assert.equal(update?.updateVersion, "0.4.3-abcdef2");
+    assert.deepEqual(update?.missing, []);
     const observe = (holding: string[] = []) => claim(machineId, holding, true, true, holding, undefined, false, false, true);
     const first = (await observe())!;
     const second = (await observe([String(first.task.id)]))!;

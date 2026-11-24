@@ -8,7 +8,7 @@ import { resolve } from 'node:path';
 export function isPackagedPath(file) {
   if (/\.test\.(ts|mjs|js)$/.test(file) || file.includes('/testing/')) return false;
   return file.startsWith('apps/daemon/') || file.startsWith('packages/core/')
-    || ['apps/web/public/install.sh', 'pnpm-lock.yaml', 'scripts/daemon-release/build.mjs'].includes(file);
+    || ['apps/web/public/install.sh', 'pnpm-lock.yaml', 'pnpm-workspace.yaml', 'scripts/build-core.mjs', 'scripts/daemon-release/build.mjs'].includes(file);
 }
 
 /** 清单一行格式：`<版本> <文件名> <sha256>`，版本为 `<package 版本>-<提交>`。 */
@@ -19,7 +19,11 @@ export function parseRelease(text) {
   return { version, file, sha, base: match.slice(1, 4).map(Number), commit: match[4] };
 }
 
-function compareBase(a, b) {
+export function baseVersion(version) {
+  return /^(\d+)\.(\d+)\.(\d+)$/.exec(version)?.slice(1, 4).map(Number) ?? null;
+}
+
+export function compareBase(a, b) {
   for (let i = 0; i < 3; i++) if (a[i] !== b[i]) return Math.sign(a[i] - b[i]);
   return 0;
 }
@@ -32,7 +36,7 @@ function compareBase(a, b) {
 export function checkPublished({ published, localVersion, changedFiles }) {
   const release = published ? parseRelease(published) : null;
   if (!release) return { ok: false, reason: '线上清单没有这个平台的安装包，或格式无法识别' };
-  const local = /^(\d+)\.(\d+)\.(\d+)$/.exec(localVersion)?.slice(1, 4).map(Number);
+  const local = baseVersion(localVersion);
   if (!local) return { ok: false, reason: `仓库 daemon 版本无效：${localVersion}` };
   if (compareBase(release.base, local) < 0) {
     return { ok: false, reason: `已发布 ${release.version}，仓库版本是 ${localVersion}` };

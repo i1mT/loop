@@ -2,6 +2,7 @@
 import {readFileSync,writeFileSync,renameSync,openSync,readSync,closeSync,statSync,createReadStream,existsSync} from 'node:fs';
 import {createHash} from 'node:crypto';
 import {join,resolve} from 'node:path';
+import { requireNewRelease } from './version-check.mjs';
 const dir=resolve(process.argv[2]);
 const base=process.env.LOOP_GATEWAY;
 const token=process.env.LOOP_ADMIN_TOKEN;
@@ -19,7 +20,14 @@ async function call(file,method,query='',body,extra={}){
   }catch(error){if(method!=='PUT'||attempt>=2)throw error;await new Promise(resolve=>setTimeout(resolve,500*(attempt+1)));}
  }
 }
+async function publishedManifest() {
+ const res = await fetch(`${base}/api/daemon-releases/manifest.json`, { headers, redirect: 'manual', cache: 'no-store', signal: AbortSignal.timeout(15000) });
+ if (res.status === 404) return {};
+ if (!res.ok) throw new Error(`无法读取已发布的清单（HTTP ${res.status}）`);
+ return res.json();
+}
 const manifest=JSON.parse(readFileSync(join(dir,'manifest.json'),'utf8'));
+requireNewRelease(await publishedManifest(), manifest);
 for(const {file,sha256} of Object.values(manifest)){
  const local=join(dir,file);const size=statSync(local).size;
  const hash=createHash('sha256');for await(const chunk of createReadStream(local))hash.update(chunk);
@@ -51,5 +59,7 @@ for(const {file,sha256} of Object.values(manifest)){
   delete progress[file];save();
  }finally{closeSync(fd);}
 }
-await call('manifest.json','PUT','',JSON.stringify(manifest),{'content-type':'application/json'});
+const current = await publishedManifest();
+requireNewRelease(current, manifest);
+await call('manifest.json','PUT','',JSON.stringify({ ...current, ...manifest }),{'content-type':'application/json'});
 console.log('全部安装包已发布。');

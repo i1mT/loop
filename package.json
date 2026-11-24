@@ -5,6 +5,7 @@
   "scripts": {
     "build": "pnpm -r run build",
     "typecheck": "pnpm -r run typecheck",
+    "check:daemon-version": "node scripts/daemon-release/version-check.mjs",
     "test": "node --experimental-strip-types --no-warnings --test packages/core/dist/*.test.js apps/daemon/src/*.test.ts apps/web/lib/*.test.ts apps/web/lib/feishu/tests/*.test.ts apps/web/lib/task-plan/*.test.ts apps/web/lib/machine-access/*.test.ts scripts/lib/*.test.mjs scripts/daemon-release/*.test.mjs",
     "postinstall": "node scripts/build-core.mjs"
   },
