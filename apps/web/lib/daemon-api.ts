@@ -23,7 +23,6 @@ import {
   canDrainWorkInbox,
   canOverrideOutcome,
   canRepublish,
-  canRestore,
   canRetryPublish,
   hasLegacySessionTimeout,
   STAGE_LABEL,
@@ -309,17 +308,16 @@ async function ensureSession(
  * - 需要你：记通知
  * - 待审核：记通知；若任务不需要发布审核（属性 release_review=0），直接批准
  */
-export async function transitionTo(
+async function transitionTo(
   taskId: string,
   state: SessionState,
+  leaseId: string,
+  daemonId: string,
 ): Promise<{ stage: Stage; rejected: boolean }> {
   const task = await getTask(taskId);
   if (!task) return { stage: "failed", rejected: true };
   if (task.paused_at) return { stage: task.stage, rejected: false };
   const db = await getDb();
-  if (state === "idle" && await db.prepare(
-    `SELECT 1 FROM inbox WHERE task_id=? AND kind='message' AND delivered_at IS NULL LIMIT 1`,
-  ).bind(taskId).first()) return { stage: task.stage, rejected: false };
   const technicalPlan = await getTechnicalPlan(db, taskId, task.round);
   if (
     technicalPlan &&
@@ -327,24 +325,21 @@ export async function transitionTo(
     state === "idle"
   )
     return { stage: task.stage, rejected: false };
-  // 需要方案审核、且方案还没批准：这一轮结束时只是交出方案，进入方案审核
-  if (
-    state === "idle" &&
-    task.stage === "running" &&
-    task.plan_review &&
-    !task.plan_approved
-  ) {
-    await setStage(taskId, "plan_reviewing");
-    await notify(taskId, "plan_reviewing", "方案已产出，等待你批准后再实现");
-    return { stage: "plan_reviewing", rejected: false };
-  }
-  // 审核已通过、正在发布：阶段只由发布结果推进，会话事件（迟到的 idle、被取消等）不能改动
+  // 审核通过后，阶段只由发布结果推进，忽略迟到的会话状态。
   if (task.stage === "approved" || task.stage === "publishing" || isDeliveryStage(task.stage))
     return { stage: task.stage, rejected: false };
   if (state === "idle" && await getDelivery(db, task.id, task.round)) return { stage: task.stage, rejected: false };
-  const r = nextTaskStage(task.stage, state);
+  const awaitingLegacyPlan = state === "idle" && task.stage === "running" && task.plan_review && !task.plan_approved;
+  const r = awaitingLegacyPlan ? { stage: "plan_reviewing" as const, rejected: false } : nextTaskStage(task.stage, state);
   if (r.stage === task.stage) return r;
-  await setStage(taskId, r.stage);
+  const at = now();
+  const changed = await db.prepare(`UPDATE tasks SET stage=?,updated_at=? WHERE id=? AND stage=? AND round=? AND paused_at IS NULL
+    AND EXISTS (SELECT 1 FROM leases WHERE id=? AND task_id=tasks.id AND daemon_id=? AND released=0 AND expires_at>?)
+    AND (NOT ? OR NOT EXISTS (SELECT 1 FROM inbox WHERE task_id=tasks.id AND kind='message' AND delivered_at IS NULL))`)
+    .bind(r.stage, at, taskId, task.stage, task.round, leaseId, daemonId, at, state === "idle").run();
+  if (!changed.meta.changes) return { stage: task.stage, rejected: true };
+  if (r.stage === "plan_reviewing")
+    await notify(taskId, "plan_reviewing", "方案已产出，等待你批准后再实现");
   if (r.stage === "needs_you")
     await notify(taskId, "needs_you", "会话需要你决定");
   if (r.stage === "reviewing") {
@@ -354,7 +349,18 @@ export async function transitionTo(
   return r;
 }
 
-/** 方案审核：批准后把"按方案实现"发给会话；驳回则任务结束 */
+/** 记录驳回意见，供后续在原会话继续修改。 */
+async function recordRejection(task: TaskRow, reason: string) {
+  const db = await getDb();
+  const changed = await stageChange(db, db.prepare(`UPDATE tasks SET stage='rejected',error=?,updated_at=?
+    WHERE id=? AND stage=? AND round=? AND updated_at=? RETURNING id`)
+    .bind(reason || null, now(), task.id, task.stage, task.round, task.updated_at), task.id, reason);
+  if (changed.rowCount !== 1) return { ok: false, error: "任务状态已经变化，请刷新后重试" };
+  await notify(task.id, "rejected", `${task.stage === "plan_reviewing" ? "方案" : ""}已驳回${reason ? `：${reason}` : ""}`);
+  return { ok: true };
+}
+
+/** 方案审核：批准后把“按方案实现”发给会话。 */
 export async function decidePlan(
   taskId: string,
   decision: "approve" | "reject",
@@ -370,12 +376,8 @@ export async function decidePlan(
       ok: false,
       error: `当前阶段是 ${STAGE_LABEL[task.stage] ?? task.stage}，不能审核方案`,
     };
+  if (decision === "reject") return recordRejection(task, reason);
   const db = await getDb();
-  if (decision === "reject") {
-    await setStage(taskId, "rejected",reason);
-    await notify(taskId, "rejected", `方案已驳回：${reason || "无说明"}`);
-    return { ok: true };
-  }
   const technicalPlan = await getTechnicalPlan(db, taskId, task.round ?? 1);
   if (technicalPlan) {
     if (revision === undefined || revision !== technicalPlan.revision)
@@ -492,7 +494,7 @@ export async function ingestEvents(
       .prepare(`UPDATE sessions SET state=?, updated_at=? WHERE id=?`)
       .bind(state, now(), sessionId)
       .run();
-    const r = await transitionTo(lease.task_id, state);
+    const r = await transitionTo(lease.task_id, state, leaseId, daemonId);
     if (r.rejected) rejectedStageChanges++;
   }
   return {
@@ -521,7 +523,7 @@ export async function updateSessionState(
     .prepare(`UPDATE sessions SET state=?, updated_at=? WHERE id=?`)
     .bind(state, now(), sessionId)
     .run();
-  const r = await transitionTo(row.task_id, state);
+  const r = await transitionTo(row.task_id, state, leaseId, daemonId);
   return { ok: true, status: 200, rejectedStageChanges: r.rejected ? 1 : 0 };
 }
 
@@ -576,19 +578,12 @@ export async function reportHead(
       .bind(head, pr.branch ?? null, pr.prNumber, pr.prUrl ?? null, now(), current.id, current.round, leaseId, daemonId, now()).run();
     return { ok: result.meta.changes === 1, status: result.meta.changes === 1 ? 200 : 409 };
   }
-  await db
-    .prepare(
-      `UPDATE tasks SET head_sha=?, branch=COALESCE(?, branch), pr_number=COALESCE(?, pr_number), pr_url=COALESCE(?, pr_url), updated_at=? WHERE id=?`,
-    )
-    .bind(
-      head,
-      pr.branch ?? null,
-      pr.prNumber ?? null,
-      pr.prUrl ?? null,
-      now(),
-      row.task_id,
-    )
-    .run();
+  const saved = await db.prepare(`UPDATE tasks SET head_sha=?, branch=COALESCE(?, branch),
+      pr_number=COALESCE(?, pr_number), pr_url=COALESCE(?, pr_url), updated_at=?
+    WHERE id=? AND round=? AND stage IN ('running','reviewing','needs_you') AND paused_at IS NULL
+      AND EXISTS(SELECT 1 FROM leases WHERE id=? AND task_id=tasks.id AND daemon_id=? AND released=0 AND expires_at>?)`)
+    .bind(head, pr.branch ?? null, pr.prNumber ?? null, pr.prUrl ?? null, now(), row.task_id, current.round, leaseId, daemonId, now()).run();
+  if (!saved.meta.changes) return { ok: false, status: 409, error: "任务阶段或租约已变化" };
   // 自动批准的任务可能先于提交回传进入待审核：此时补做一次批准
   const task = await getTask(row.task_id);
   if (task && task.stage === "reviewing" && !task.release_review)
@@ -640,9 +635,7 @@ export async function rejectTask(
       ok: false,
       error: `当前阶段是 ${STAGE_LABEL[task.stage] ?? task.stage}，不能驳回`,
     };
-  await setStage(taskId, "rejected",reason);
-  await notify(taskId, "rejected", `已驳回：${reason || "无说明"}`);
-  return { ok: true };
+  return recordRejection(task, reason);
 }
 
 /** 取消任务：除发布中与已结束外的任何阶段都可以取消。已有会话的由守护进程在下一次心跳时收尾。 */
@@ -997,30 +990,24 @@ export async function enqueueForTask(
   return { ok: true };
 }
 
-/** 领取后无法启动：释放租约，任务进入 failed（终态，需人工重开） */
+/** 接管或启动失败。旧租约不能把已经重试的任务打回失败。 */
 export async function failLease(
   leaseId: string,
   daemonId: string,
   reason: string,
 ): Promise<{ ok: boolean; status: number; error?: string }> {
   const db = await getDb();
-  const lease = await db
-    .prepare(`SELECT * FROM leases WHERE id=?`)
-    .bind(leaseId)
-    .first<{ task_id: string; daemon_id: string; released: number }>();
-  if (!lease || lease.daemon_id !== daemonId)
-    return { ok: false, status: 409, error: "租约不属于该守护进程" };
-  await db
-    .prepare(`UPDATE leases SET released=1 WHERE id=?`)
-    .bind(leaseId)
-    .run();
-  await db
-    .prepare(
-      `UPDATE tasks SET error=?, stage='failed', updated_at=? WHERE id=?`,
-    )
-    .bind(reason, now(), lease.task_id)
-    .run();
-  await notify(lease.task_id, "failed", `启动失败：${reason}`);
+  const at = now();
+  const failed = await db.prepare(`WITH active AS (
+    SELECT t.id FROM tasks t JOIN leases l ON l.task_id=t.id
+    WHERE l.id=? AND l.daemon_id=? AND l.released=0 AND l.expires_at>? AND t.paused_at IS NULL
+      AND t.stage NOT IN ('published','rejected','failed','cancelled') FOR UPDATE OF t,l
+  ), released AS (
+    UPDATE leases SET released=1 WHERE id=? AND EXISTS (SELECT 1 FROM active)
+  ) UPDATE tasks SET error=?,stage='failed',updated_at=? WHERE id IN (SELECT id FROM active) RETURNING id`)
+    .bind(leaseId, daemonId, at, leaseId, reason, at).first<{ id: string }>();
+  if (!failed) return { ok: false, status: 409, error: "任务已结束或租约已失效" };
+  await notify(failed.id, "failed", `启动失败：${reason}`);
   return { ok: true, status: 200 };
 }
 
@@ -1091,54 +1078,6 @@ export async function retryPublishTask(
     text
       ? `已带补充要求重新执行发布：${text.slice(0, 200)}`
       : "已请求重新执行发布；沿用已经合并的 PR，不会重新创建 PR",
-  );
-  return { ok: true };
-}
-
-/**
- * 人工把取消/驳回/失败的任务改回“待审核”：清掉提交与 PR 信息、释放旧租约，
- * 守护进程会重新领回（本机还有会话记录时），必要时从分支或 PR 记录里重建工作树，再推送并创建 PR。
- */
-export async function restoreTask(
-  taskId: string,
-): Promise<{ ok: boolean; error?: string }> {
-  const task = await getTask(taskId);
-  if (!task) return { ok: false, error: "任务不存在" };
-  if (!canRestore(task.stage))
-    return {
-      ok: false,
-      error: `当前阶段是 ${STAGE_LABEL[task.stage] ?? task.stage}，不能恢复`,
-    };
-  if (task.merge_sha)
-    return {
-      ok: false,
-      error:
-        "这个任务的 PR 已经合并，代码已经在主分支；请用“重试发布”，不需要重新创建 PR",
-    };
-  const db = await getDb();
-  const s = await db
-    .prepare(`SELECT id FROM sessions WHERE task_id=? LIMIT 1`)
-    .bind(taskId)
-    .first<{ id: string }>();
-  if (!s)
-    return {
-      ok: false,
-      error: "这个任务从没有开始过会话，没有可恢复的内容；请用“重新开始”",
-    };
-  await db
-    .prepare(`UPDATE leases SET released=1 WHERE task_id=? AND released=0`)
-    .bind(taskId)
-    .run();
-  await db
-    .prepare(
-      `UPDATE tasks SET stage='reviewing', head_sha=NULL, approved_sha=NULL, merge_sha=NULL, merged_at=NULL, pr_number=NULL, pr_url=NULL, error=NULL, updated_at=? WHERE id=?`,
-    )
-    .bind(now(), taskId)
-    .run();
-  await notify(
-    taskId,
-    "restored",
-    "已由人恢复到待审核，等待守护进程重新推送并创建 PR",
   );
   return { ok: true };
 }

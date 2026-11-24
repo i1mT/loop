@@ -133,7 +133,7 @@ export async function cleanupTask(forge: Forge, repoDir: string, wt: Worktree, r
   if (remote === "delete") await forge.deleteRemoteBranch({ repoDir, branch: wt.branch });
 }
 
-/** 驳回或取消任务时关闭 PR/MR。驳回保留远端源分支。 */
+/** 驳回或取消任务时关闭 PR/MR。驳回仍可接着修改，保留本地工作树和远端源分支。 */
 export async function retireBranch(opts: {
   forge: Forge;
   githubRepo: string;
@@ -148,7 +148,7 @@ export async function retireBranch(opts: {
       githubRepo: opts.githubRepo, number: opts.pr.number, comment: `该任务已在 Loop 中被${action}。`, cwd: opts.repoDir,
     }).catch(() => undefined);
   }
-  await cleanupTask(opts.forge, opts.repoDir, opts.wt, opts.stage === "rejected" ? "keep" : "delete");
+  if (opts.stage === "cancelled") await cleanupTask(opts.forge, opts.repoDir, opts.wt, "delete");
 }
 
 /** 在指定提交上读取文件内容（不依赖工作区状态） */

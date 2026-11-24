@@ -42,7 +42,7 @@
 | publishing | published, publish_review, failed, reviewing（发布前发现提交已变，必须重新审核；智能体明确说成功/失败直接到 published/failed，没有明确结论才到 publish_review） |
 | publish_review | published, failed |
 
-终态没有自动出边。重开只允许从 `rejected / failed / cancelled` 回到 `received`，重新走分类与派发。`published` 不可重开。
+终态没有自动出边。人工操作可以继续原任务，或者用原内容新建任务。开发与方案接续复用原任务轮次和会话，重新领取后继续工作。发布重试复用本轮批准及合并记录。已发布任务收到开发意见时沿用会话并新增轮次。
 
 ## 硬约束（由测试保证）
 

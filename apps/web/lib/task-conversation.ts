@@ -1,16 +1,17 @@
 import { getDb, now } from "./db.ts";
 import { stageChange } from "./feishu/jobs/context.ts";
-import { previousTaskStage, resumesClosedTask, revisesReview, startsNewRound, type ReturnStage } from "./status.ts";
+import { canResumeWork, previousTaskStage, resumesClosedTask, revisesReview, startsNewRound, type ReturnStage } from "./status.ts";
 import { getTask, type TaskRow } from "./tasks.ts";
 
 /** 阶段变化与消息一同保存。发送和发布领取同时发生时，以先写入的阶段为准。 */
-async function updateConversation(task: TaskRow, action: "send" | ReturnStage | "after-publish" | "clear-request", text?: string, key?: string) {
+async function updateConversation(task: TaskRow, action: "send" | ReturnStage | "after-publish" | "clear-request" | "resume-work", text?: string, key?: string) {
   const db = await getDb();
   const stage = task.stage;
   const newRound = startsNewRound(stage, !!task.merge_sha);
   const returned = action === "development" || action === "reviewing";
+  const recovering = action === "resume-work";
   const sending = action === "send" || action === "after-publish";
-  const intoDevelopment = action === "development" || (sending && (newRound || resumesClosedTask(stage) || revisesReview(stage)));
+  const intoDevelopment = action === "development" || recovering || (sending && (newRound || resumesClosedTask(stage) || revisesReview(stage)));
   const target = action === "reviewing" ? "reviewing" : action === "development" ? "needs_you" : intoDevelopment ? "running" : stage;
   const round = task.round + Number(newRound && intoDevelopment);
   const resetPr = round !== task.round || stage === "cancelled" || stage === "rejected";
@@ -30,13 +31,17 @@ async function updateConversation(task: TaskRow, action: "send" | ReturnStage | 
       merge_sha=CASE WHEN ? THEN NULL ELSE merge_sha END,
       plan_approved=CASE WHEN ? THEN 0 ELSE plan_approved END,
       archived_at=CASE WHEN ? THEN NULL ELSE archived_at END,
-      release_review=CASE WHEN ? THEN 1 ELSE release_review END
-    WHERE id=? AND stage=? AND round=?
+      release_review=CASE WHEN ? THEN 1 ELSE release_review END,
+      paused_at=CASE WHEN ? THEN NULL ELSE paused_at END
+    WHERE id=? AND stage=? AND round=? AND (NOT ? OR updated_at=?)
       AND (NOT ? OR EXISTS (SELECT 1 FROM inbox WHERE task_id=tasks.id AND after_publish=1 AND delivered_at IS NULL))
     RETURNING id,project_id,round
   ), message AS (
     INSERT INTO inbox(task_id,kind,body,created_at,after_publish,dedupe_key)
-    SELECT id,'message',?, ?, ?, ? FROM moved WHERE ?::text IS NOT NULL ON CONFLICT DO NOTHING
+    SELECT id,'message',?, ?, ?, ? FROM moved WHERE ?::text IS NOT NULL
+      AND (NOT ? OR (EXISTS (SELECT 1 FROM sessions WHERE task_id=moved.id)
+        AND NOT EXISTS (SELECT 1 FROM inbox WHERE task_id=moved.id AND delivered_at IS NULL AND dedupe_key LIKE ?)))
+    ON CONFLICT DO NOTHING
   ), ready AS (
     UPDATE inbox SET after_publish=0, delivered_at=CASE WHEN kind='rewind' THEN ? ELSE delivered_at END
     WHERE task_id IN (SELECT id FROM moved) AND after_publish=1 AND ?
@@ -63,12 +68,13 @@ async function updateConversation(task: TaskRow, action: "send" | ReturnStage | 
   ) SELECT round FROM moved`).bind(
     target, round, at, intoDevelopment || returned, intoDevelopment, intoDevelopment || returned,
     resetPr, resetPr, resetPr, resetPr, round !== task.round, intoDevelopment || returned, action === "reviewing",
-    task.id, stage, task.round, action === "after-publish",
-    text ?? null, at, Number(stage === "publishing"), key ?? null, text ?? null,
-    at, stage !== "publishing", release, task.round, at, round !== task.round, at, stage === "plan_reviewing" && intoDevelopment,
-    returned ? "rewind" : "iterate",
+    recovering || (sending && resumesClosedTask(stage)),
+    task.id, stage, task.round, recovering, task.updated_at, action === "after-publish",
+    text ?? null, at, Number(stage === "publishing"), key ?? null, text ?? null, recovering, `resume-work:${task.round}:%`,
+    at, stage !== "publishing", release || recovering, task.round, at, round !== task.round, at, intoDevelopment,
+    returned ? "rewind" : recovering ? "resumed" : "iterate",
     round !== task.round ? `继续开发（第 ${round} 轮）${task.pr_url ? `，上一轮 PR：${task.pr_url}` : ""}` : detail,
-    at, returned || round !== task.round,
+    at, returned || recovering || round !== task.round,
   ), task.id, detail);
   return result.rowCount === 1;
 }
@@ -89,10 +95,29 @@ export async function sendTaskReply(taskId: string, text: string, key?: string) 
   return { ok: false, status: 409, error: "任务状态刚刚发生变化，请再发送一次" } as const;
 }
 
+/** 人工重试和会话留言使用同一条开发接续路径。已存在的会话必须接着用。 */
+export async function resumeTaskWork(taskId: string) {
+  const task = await getTask(taskId);
+  if (!task) return { ok: false, status: 404, error: "任务不存在" } as const;
+  const session = task.stage === "needs_you" ? await (await getDb()).prepare(
+    "SELECT state FROM sessions WHERE task_id=? ORDER BY created_at DESC LIMIT 1",
+  ).bind(taskId).first<{ state: string }>() : null;
+  if (!canResumeWork(task, session?.state)) {
+    return { ok: false, status: 409, error: "当前阶段无法继续开发或方案，请刷新任务" } as const;
+  }
+  const text = task.stage === "rejected"
+    ? `上一次审核已驳回。请根据审核意见继续处理，完成后重新提交审核。${task.error ? `\n驳回原因：${task.error}` : ""}`
+    : "请查看原会话和当前工作树，继续完成上一步尚未完成的工作。保留已有进展，避免重复已完成的操作。";
+  if (!await updateConversation(task, "resume-work", text, `resume-work:${task.round}:${crypto.randomUUID()}`)) {
+    return { ok: false, status: 409, error: "任务状态刚刚发生变化，请刷新后重试" } as const;
+  }
+  return { ok: true } as const;
+}
+
 export async function rewindTask(taskId: string, target: ReturnStage) {
   const task = await getTask(taskId);
   if (!task) return { ok: false, status: 404, error: "任务不存在" } as const;
-  if (previousTaskStage(task.stage, !!task.merge_sha, !!task.head_sha) === target) {
+  if (previousTaskStage(task.stage, !!task.merge_sha) === target) {
     if (task.stage === "publishing") {
       const db = await getDb();
       // 锁住任务行，确保发布结果落库前请求已经保存。重复点击只保留一条请求。
@@ -122,7 +147,7 @@ export async function resumeAfterPublish(machineId: string): Promise<void> {
   if (task.hasMessage || task.stage === "running" || task.stage === "reviewing") {
     await updateConversation(task, task.hasMessage ? "after-publish" : "clear-request");
   } else {
-    await updateConversation(task, previousTaskStage(task.stage, !!task.merge_sha, !!task.head_sha) ?? "development");
+    await updateConversation(task, "reviewing");
   }
 }
 

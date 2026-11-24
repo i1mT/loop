@@ -8,11 +8,11 @@ import { Card } from "@/components/ui/page-header.tsx";
 import { useToast } from "@/components/ui/toast.tsx";
 import { ApiError, apiPost, mutate, useApi } from "@/lib/client-api.ts";
 import { shortSha } from "@/lib/format.ts";
-import { canRestore, canRetryPublish, hasLegacySessionTimeout, isLegacyPublishTimeout, type TaskProgress } from "@/lib/status.ts";
+import { canResumeWork, canRetryPublish, hasLegacySessionTimeout, isLegacyPublishTimeout, workResumeLabel, type TaskProgress } from "@/lib/status.ts";
 import type { Item } from "@/lib/session-fold.ts";
 import type { TaskItem } from "@/lib/types.ts";
 
-export function ReviewCard({ task, progress, checks, reload }: { task: TaskItem; progress: TaskProgress; checks: Extract<Item, { type: "check" }>[]; reload: () => void }) {
+export function ReviewCard({ task, sessionState, planning, progress, checks, reload }: { task: TaskItem; sessionState?: string; planning: boolean; progress: TaskProgress; checks: Extract<Item, { type: "check" }>[]; reload: () => void }) {
   const toast = useToast();
   const technicalPlan = useApi<{ plan: { round: number; revision: number } | null }>(task.stage === "plan_reviewing" ? `/api/tasks/${task.id}/technical-plan` : null);
   const [busy, setBusy] = useState<"approve" | "reject" | "republish" | "restore" | "retry-publish" | null>(null);
@@ -54,15 +54,15 @@ export function ReviewCard({ task, progress, checks, reload }: { task: TaskItem;
     }
   }
 
-  async function restore() {
+  async function resumeWork() {
     setBusy("restore");
     try {
       await apiPost(`/api/tasks/${task.id}/restore`);
       mutate("/api/tasks");
       reload();
-      toast("ok", "已恢复到待审核，守护进程会重建工作树并重新创建 PR");
+      toast("ok", "已安排执行机器接手任务");
     } catch (e) {
-      toast("error", e instanceof ApiError ? e.message : "恢复失败");
+      toast("error", e instanceof ApiError ? e.message : "任务恢复失败");
     } finally {
       setBusy(null);
     }
@@ -119,6 +119,11 @@ export function ReviewCard({ task, progress, checks, reload }: { task: TaskItem;
     ? "这次发布超时，尚未收到结果。"
     : task.error;
   const canRetryPublishNow = canRetryPublish(task.stage, !!task.pr_url, !!task.approved_sha, !!task.merge_sha);
+  const resumeButton = canResumeWork(task, sessionState) && (
+    <Button variant="primary" loading={busy === "restore"} disabled={!!busy} onClick={resumeWork}>
+      {workResumeLabel(task.stage, planning)}
+    </Button>
+  );
   const Check = ({ label, ok }: { label: string; ok: boolean | undefined }) => (
     <li className="flex items-center gap-2 text-[13px]">
       {ok === undefined ? <Hourglass className="size-4 text-ink-3" aria-hidden /> : ok ? <CheckCircle2 className="size-4 text-ok" aria-hidden /> : <XCircle className="size-4 text-bad" aria-hidden />}
@@ -132,7 +137,7 @@ export function ReviewCard({ task, progress, checks, reload }: { task: TaskItem;
       {task.stage === "plan_reviewing" && (
         <div className="grid gap-3">
           <h2 className="text-[15px] font-semibold">方案审核</h2>
-          <p className="text-[13px] text-ink-2">{technicalPlan.data?.plan ? `请在「技术方案」中查看第 ${technicalPlan.data.plan.round} 轮、版本 ${technicalPlan.data.plan.revision}。批准后，智能体会按照这个版本开始实现。` : "请查看会话中的方案。批准后智能体开始实现；驳回后任务结束。"}</p>
+          <p className="text-[13px] text-ink-2">{technicalPlan.data?.plan ? `请在「技术方案」中查看第 ${technicalPlan.data.plan.round} 轮、版本 ${technicalPlan.data.plan.revision}。批准后，智能体会按照这个版本开始实现。` : "请查看会话中的方案。批准后智能体开始实现。"}</p>
           {technicalPlan.error && <p role="alert" className="text-xs text-bad">无法读取方案版本，请刷新后重试。</p>}
           <Button variant="primary" loading={busy === "approve"} disabled={technicalPlan.loading || !!technicalPlan.error || !!busy} onClick={() => decide("plan", "approve")}>
             批准方案，开始实现
@@ -169,12 +174,13 @@ export function ReviewCard({ task, progress, checks, reload }: { task: TaskItem;
                 </LinkButton>
               ) : (
                 <div className="grid gap-2 rounded-control bg-warn-soft px-3 py-2 text-[13px] text-warn">
-                  <p>PR 还没有创建。{publish && !publish.ok ? `推送或创建失败：${publish.output ?? ""}。守护进程每分钟会自动重试，也可以现在手动重试。` : "稍候片刻。"}</p>
-                  <div>
+                  <p>PR 还没有创建。{publish && !publish.ok ? `推送或创建失败：${publish.output ?? ""}。守护进程每分钟会自动重试，也可以现在手动重试。` : "可以让智能体接着处理。"}</p>
+                  {resumeButton}
+                  {(task.head_sha || (publish && !publish.ok)) && <div>
                     <Button size="sm" loading={busy === "republish"} disabled={!!busy} onClick={republish}>
                       重新推送并创建 PR
                     </Button>
-                  </div>
+                  </div>}
                 </div>
               )}
               <ul className="grid gap-1.5 rounded-control bg-canvas px-3 py-2.5">
@@ -225,9 +231,9 @@ export function ReviewCard({ task, progress, checks, reload }: { task: TaskItem;
             <AlertTriangle className="size-4 text-warn" aria-hidden />
             需要你
           </h2>
-          <p className="text-[13px] text-ink-2">智能体在等你的决定。请在会话里点选项，或直接回复。</p>
+          <p className="text-[13px] text-ink-2">{sessionState === "crashed" ? "智能体进程已退出，可以重试并接续原会话。" : "智能体在等你的决定。请在会话里点选项，或直接回复。"}</p>
           {task.error && <p className="max-h-48 overflow-auto whitespace-pre-wrap break-words rounded-control bg-canvas px-3 py-2 text-[13px] text-ink-2">{task.error}</p>}
-          <LinkButton size="sm" variant="primary" href={`/tasks/${task.id}#task-reply`}>前往会话</LinkButton>
+          {resumeButton || <LinkButton size="sm" variant="primary" href={`/tasks/${task.id}#task-reply`}>前往会话</LinkButton>}
         </div>
       )}
 
@@ -268,9 +274,9 @@ export function ReviewCard({ task, progress, checks, reload }: { task: TaskItem;
               </div>
             </div>
           ) : (
-            canRestore(task.stage) && <RestoreHint busy={busy === "restore"} disabled={!!busy} onRestore={restore} />
+            resumeButton
           )}
-          {task.pr_number && (
+          {canRetryPublishNow && task.pr_number && (
             <>
               <p className="text-xs text-ink-3">如果其实已经发布成功（例如合并 PR 会自动触发部署），可以手动改正。</p>
               <Button onClick={() => setMarking("published")}>标记为已发布</Button>
@@ -290,7 +296,8 @@ export function ReviewCard({ task, progress, checks, reload }: { task: TaskItem;
               <p className="mt-1 text-[13px] leading-5 text-ink-2">{task.stage === "publishing" ? (task.merge_sha ? "代码已合并。发布完成后会在这里显示结果。" : "PR 合并后会开始发布。") : info.hint || "可在会话中查看进度或补充要求。"}</p>
             </div>
           </div>
-          {["rejected", "cancelled"].includes(task.stage) && <RestoreHint busy={busy === "restore"} disabled={!!busy} onRestore={restore} />}
+          {task.stage === "rejected" && task.error && <p className="break-words text-[13px] text-ink-2">{task.error}</p>}
+          {resumeButton}
         </div>
       )}
 
@@ -306,7 +313,7 @@ export function ReviewCard({ task, progress, checks, reload }: { task: TaskItem;
         </div>
       </Dialog>
 
-      <Dialog open={!!rejecting} onOpenChange={(v) => !v && setRejecting(null)} title="驳回这个任务？" description="驳回后任务结束，不会合并。想让智能体继续改，请改为在会话里评论。">
+      <Dialog open={!!rejecting} onOpenChange={(v) => !v && setRejecting(null)} title="驳回这个任务？" description="驳回会停止本次处理。之后可以用原会话继续，驳回意见也会交给智能体。">
         <div className="grid gap-4">
           <Field label="原因（可选）">{(id) => <Textarea id={id} value={reason} onChange={(e) => setReason(e.target.value)} rows={3} />}</Field>
           <div className="flex justify-end gap-2">
@@ -318,17 +325,5 @@ export function ReviewCard({ task, progress, checks, reload }: { task: TaskItem;
         </div>
       </Dialog>
     </Card>
-  );
-}
-
-/** 取消、驳回、失败后的“改回待审核”：误操作或想接着用已有的改动时用 */
-function RestoreHint({ busy, disabled, onRestore }: { busy: boolean; disabled: boolean; onRestore: () => void }) {
-  return (
-    <>
-      <p className="text-xs text-ink-3">如果是误操作，或想接着用已有的改动：改回“待审核”，守护进程会重建工作树、重新推送并创建 PR（本机需要还留着这个任务的会话记录）。</p>
-      <Button loading={busy} disabled={disabled} onClick={onRestore}>
-        恢复到待审核（重新创建 PR）
-      </Button>
-    </>
   );
 }

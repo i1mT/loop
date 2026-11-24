@@ -19,7 +19,7 @@ import { TaskProvider } from "@/components/task/task-context.tsx";
 import { useToast } from "@/components/ui/toast.tsx";
 import { shortSha, timeAgo } from "@/lib/format.ts";
 import { fold } from "@/lib/session-fold.ts";
-import { canCancel, EFFORT_LABEL, hasLegacySessionTimeout, previousTaskStage, SESSION_STATE_LABEL, taskPhase, taskProgress } from "@/lib/status.ts";
+import { canCancel, EFFORT_LABEL, hasLegacySessionTimeout, isPlanning, previousTaskStage, SESSION_STATE_LABEL, taskPhase, taskProgress } from "@/lib/status.ts";
 import { useSession } from "@/lib/use-session.ts";
 import type { MachineItem } from "@/lib/types.ts";
 import { AgentName } from "@/components/agent/agent-icon.tsx";
@@ -85,9 +85,10 @@ function TaskWorkspace({ id, children }: { id: string; children: ReactNode }) {
     progress.activity = { label: "会话暂未同步", spinning: false };
   }
   const { info } = progress;
-  const phase = taskPhase(task.stage, data.delivery?.planPhase);
+  const planPhase = data.planPhase ?? data.delivery?.planPhase;
+  const phase = taskPhase(task.stage, planPhase);
   const running = !error && info.tone === "live";
-  const returnTo = data.delivery ? null : previousTaskStage(task.stage, !!task.merge_sha, !!task.head_sha);
+  const returnTo = data.delivery ? null : previousTaskStage(task.stage, !!task.merge_sha);
   const returnLabel = returnTo === "reviewing" ? "审核" : "开发";
   const rewindQueued = data.pending.some((item) => item.kind === "rewind");
   const rewindDescription = task.stage === "publishing"
@@ -210,7 +211,7 @@ function TaskWorkspace({ id, children }: { id: string; children: ReactNode }) {
         <aside className="task-workspace-rail grid min-w-0 content-start gap-4" aria-label="任务状态与执行详情">
           <div className="task-workspace-summary min-w-0 empty:hidden">
             {data.delivery && <DeliveryCard task={task} state={data.delivery.state} previousProduction={data.delivery.previousProduction} reload={reload} />}
-            {(!data.delivery || (!isDeliveryStage(task.stage) && task.stage !== "published")) && <ReviewCard task={task} progress={progress} checks={checks} reload={reload} />}
+            {(!data.delivery || (!isDeliveryStage(task.stage) && task.stage !== "published")) && <ReviewCard task={task} sessionState={data.session?.state} planning={isPlanning(planPhase, data.review?.planReview)} progress={progress} checks={checks} reload={reload} />}
           </div>
           <section className="task-workspace-details min-w-0 border-t border-line px-1 pb-2 pt-4" aria-labelledby="execution-details">
             <h2 id="execution-details" className="mb-3 text-sm font-semibold">执行详情</h2>

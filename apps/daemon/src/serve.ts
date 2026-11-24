@@ -95,6 +95,7 @@ interface ActiveSession {
   forwarded: number; // 已确认回传到的 seq
   inboxAccepted: Set<number>; // 确认请求失败时只重试确认，不重复执行消息
   lost: boolean; // 租约被网关收回：停止写入
+  stopping?: Promise<void>;
   reportedHead: string | null; // 已经回传过的提交
   /** 这个任务用的代码托管实现：GitHub 用 gh，自建 GitLab 走 REST API */
   forge: Forge;
@@ -247,7 +248,7 @@ export async function serve(opts: ServeOptions): Promise<(() => Promise<void>) |
         )
         .catch(() => null);
       if (h?.status === 409) markLost(d, sid, a, log);
-      // 人驳回或取消了任务：关闭 PR、清理 worktree、释放租约（发布中的任务由发布流程自己收尾）
+      // 人驳回或取消了任务：关闭 PR、释放租约；驳回保留工作树（发布中的任务由发布流程自己收尾）
       else if (
         h &&
         (h.data.stage === "rejected" || h.data.stage === "cancelled") &&
@@ -267,17 +268,19 @@ export async function serve(opts: ServeOptions): Promise<(() => Promise<void>) |
         // 任务已结束（会话自己失败等）：停止管理并释放租约；保留 PR 与工作树供人查看
         retiring.add(sid);
         a.lost = true;
-        void ctx.d.cancel(sid, { local: true }).catch(() => undefined);
+        a.stopping = ctx.d.cancel(sid, { local: true }).catch(() => undefined);
         void gw
           .call("POST", `/api/daemon/leases/${a.leaseId}/release`, {
             daemonId: opts.daemonId,
           })
           .catch(() => undefined);
-        active.delete(sid);
+        void a.stopping.finally(() => {
+          active.delete(sid);
+          retiring.delete(sid);
+        });
         log(
           `任务 ${a.taskId} 已${h.data.stage === "failed" ? "失败" : "发布"}，停止管理会话 ${sid} 并释放租约`,
         );
-        retiring.delete(sid);
       }
     }
     for (const p of publishing.values()) {
@@ -416,6 +419,7 @@ export async function serve(opts: ServeOptions): Promise<(() => Promise<void>) |
       }
 
       // 2. 收件箱优先：先执行待处理消息，再报告空闲状态与提交，避免恢复时把旧提交重新交给审核
+      const inboxReady = new Set<string>();
       for (const [sid, a] of active) {
         if (a.lost || isPublishing(publishing, a.taskId)) continue;
         const r = await gw.call<{
@@ -428,6 +432,9 @@ export async function serve(opts: ServeOptions): Promise<(() => Promise<void>) |
             optionId: string | null;
           }[];
         }>("GET", `/api/daemon/sessions/${sid}/inbox?after=0&mode=work`);
+        // 新会话要先回传事件才能在网关注册。即使暂时取不到收件箱，也要继续回传。
+        if (r.status !== 200) continue;
+        inboxReady.add(sid);
         for (const item of r.data.items ?? []) {
           if (a.inboxAccepted.has(item.id)) {
             if ((await gw.call("POST", `/api/daemon/inbox/${item.id}/ack`)).status === 200) a.inboxAccepted.delete(item.id);
@@ -482,6 +489,7 @@ export async function serve(opts: ServeOptions): Promise<(() => Promise<void>) |
       for (const [sid, a] of active) {
         if (
           a.lost ||
+          !inboxReady.has(sid) ||
           isPublishing(publishing, a.taskId) ||
           Date.now() < a.retryAt
         )
@@ -724,7 +732,7 @@ async function retireTask(
     .catch(() => undefined);
   ctx.active.delete(sid);
   ctx.log(
-    `任务 ${a.taskId} 已${stage === "rejected" ? "驳回" : "取消"}：已关闭 PR、清理工作树并释放租约`,
+    `任务 ${a.taskId} 已${stage === "rejected" ? "驳回，保留工作树" : "取消，清理工作树"}，已释放租约`,
   );
 }
 
@@ -1033,7 +1041,7 @@ async function startOrReattach(ctx: Ctx, claim: Claim): Promise<void> {
   const known = t.sessionId ? active.get(t.sessionId) : undefined;
   if (known && !known.lost && known.leaseId === claim.leaseId) return;
   if (known) {
-    await d.cancel(t.sessionId!, { local: true }).catch(() => undefined);
+    await (known.stopping ?? d.cancel(t.sessionId!, { local: true }).catch(() => undefined));
     active.delete(t.sessionId!);
   }
   // 本机已有这个任务的会话，一律接管它，绝不新开会话（否则同一任务会被做两遍）
@@ -1074,9 +1082,10 @@ async function startOrReattach(ctx: Ctx, claim: Claim): Promise<void> {
         return;
       }
     } catch (e) {
-      log(
-        `重建工作树失败（任务 ${t.id}）：${(e as Error).message.split("\n")[0]}`,
-      );
+      const reason = `重建工作树失败：${(e as Error).message.split("\n")[0]}`;
+      log(`任务 ${t.id} ${reason}`);
+      await failLease(ctx, claim.leaseId, reason);
+      return;
     }
     // 发布后继续迭代（第 N+1 轮）：上一轮的 PR 已合并。工作树对齐到最新的主分支，作为这一轮的新基线，
     // 并且不再转发旧会话里过期的事件（否则“已取消”之类的旧状态会把任务打回去）
@@ -1109,10 +1118,14 @@ async function startOrReattach(ctx: Ctx, claim: Claim): Promise<void> {
       }
     }
     if (round > 1) title = `${base.title}（第 ${round} 轮）`;
-    if (!d.isLive(sid))
-      await d
-        .resume(sid)
-        .catch((e) => log(`恢复会话 ${sid} 失败：${(e as Error).message}`));
+    try {
+      if (!d.isLive(sid)) await d.resume(sid);
+    } catch (e) {
+      const reason = `恢复原会话失败：${(e as Error).message.split("\n")[0]}`;
+      log(`任务 ${t.id} ${reason}`);
+      await failLease(ctx, claim.leaseId, reason);
+      return;
+    }
     active.set(sid, {
       leaseId: claim.leaseId,
       taskId: t.id,
@@ -1505,12 +1518,13 @@ async function deliver(
 function markLost(
   d: LoopDaemon,
   sid: string,
-  a: Pick<ActiveSession, "taskId" | "lost">,
+  a: Pick<ActiveSession, "taskId" | "lost" | "stopping">,
   log: (m: string) => void,
 ): void {
+  if (a.lost) return;
   a.lost = true;
   log(`任务 ${a.taskId} 的租约已被网关收回，停止写入会话 ${sid}`);
-  void d.cancel(sid, { local: true });
+  a.stopping = d.cancel(sid, { local: true }).catch(() => undefined);
 }
 
 function sleep(ms: number, signal?: AbortSignal): Promise<void> {

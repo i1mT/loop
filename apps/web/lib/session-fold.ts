@@ -18,6 +18,7 @@ export interface Pending {
 
 export interface SessionResponse {
   daemonUpdate?: { machineId: string; machineName: string; version: string | null; updateVersion?: string | null; missing: DaemonCapability[] } | null;
+  planPhase?: string | null;
   delivery?: { state: DeliveryState; planPhase: string | null; previousProduction?: Awaited<ReturnType<typeof import("./delivery.ts").previousProductionRecovery>> } | null;
   ok: boolean;
   task: import("./types.ts").TaskItem;

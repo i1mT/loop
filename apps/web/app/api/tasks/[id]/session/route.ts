@@ -47,7 +47,7 @@ export async function GET(req: Request, { params }: { params: Promise<{ id: stri
     error: task.error,
   };
   const pending = await pendingConversation(id, session?.id ?? null);
-  if (!session) return json({ ok: true, task, project: projectSummary, delivery, daemonUpdate, stage: task.stage, leaseActive, session: null, events: [], pending, review, notifications, hasMore: false });
+  if (!session) return json({ ok: true, task, project: projectSummary, delivery, planPhase: plan?.phase ?? null, daemonUpdate, stage: task.stage, leaseActive, session: null, events: [], pending, review, notifications, hasMore: false });
   // 增量轮询：只取游标之后的少量事件。
   // 首次进入或向上翻页：从最新（或 before 之前）倒序取一页，再按 seq 升序返回。
   let events: { seq: number; kind: string; payload: unknown; at: number }[];
@@ -79,5 +79,5 @@ export async function GET(req: Request, { params }: { params: Promise<{ id: stri
     }
   }
   const questions = await taskHumanQuestions(db, id, task.round);
-  return json({ ok: true, task, project: projectSummary, delivery, daemonUpdate, stage: task.stage, leaseActive, session, events, pending, questions, review, notifications, hasMore });
+  return json({ ok: true, task, project: projectSummary, delivery, planPhase: plan?.phase ?? null, daemonUpdate, stage: task.stage, leaseActive, session, events, pending, questions, review, notifications, hasMore });
 }

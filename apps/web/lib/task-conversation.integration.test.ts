@@ -1,11 +1,11 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { claim, completePublish, ingestEvents, undeliveredInbox } from "./daemon-api.ts";
+import { claim, completePublish, decidePlan, failLease, ingestEvents, rejectTask, retryPublishTask, undeliveredInbox } from "./daemon-api.ts";
 import { useDb } from "./db.ts";
 import { hello } from "./machines.ts";
 import { migrate } from "./migrations.ts";
 import { Db } from "./pg.ts";
-import { pendingConversation, rewindTask, sendTaskReply } from "./task-conversation.ts";
+import { pendingConversation, resumeTaskWork, rewindTask, sendTaskReply } from "./task-conversation.ts";
 import { createProject, createTask, getTask } from "./tasks.ts";
 
 const dbUrl = process.env.DATABASE_URL;
@@ -95,4 +95,83 @@ test("发布进行时收下修改意见，交给发布结束后的开发轮次",
   assert.equal(next.task.sessionId, sid);
   assert.equal(next.task.round, 2);
   assert.equal((await undeliveredInbox(sid, 0, "work"))[0].body, "修一下上线脚本");
+});
+
+test("开发失败可以重试原会话，旧提交和旧租约不能把任务推回审核或失败", { skip: !dbUrl }, async () => {
+  const { db, machine, task, sid } = await fixture();
+  const old = (await claim(machine))!;
+  await ingestEvents(sid, old.leaseId, machine, [{ seq: 1, kind: "status", payload: { state: "failed" }, at: Date.now() }]);
+  await db.prepare("UPDATE tasks SET head_sha='abcdef0',pr_number=7,pr_url='https://example.com/pr/7' WHERE id=?").bind(task.id).run();
+  assert.equal((await rewindTask(task.id, "reviewing")).ok, false);
+  const attempts = await Promise.all([resumeTaskWork(task.id), resumeTaskWork(task.id)]);
+  assert.equal(attempts.filter((attempt) => attempt.ok).length, 1);
+  assert.equal((await failLease(old.leaseId, machine, "旧会话的启动错误")).status, 409);
+  const next = (await claim(machine))!;
+  assert.deepEqual([next.task.id, next.task.sessionId, next.task.round, next.task.job, next.task.headSha, next.task.prNumber], [task.id, sid, 1, "work", null, 7]);
+  assert.notEqual(next.leaseId, old.leaseId);
+  const inbox = await undeliveredInbox(sid, 0, "work");
+  assert.equal(inbox.length, 1);
+  assert.match(inbox[0].body ?? "", /继续完成/);
+  await ingestEvents(sid, next.leaseId, machine, [{ seq: 2, kind: "status", payload: { state: "idle" }, at: Date.now() }]);
+  assert.equal((await getTask(task.id))?.stage, "running", "先投递继续消息，再允许进入审核");
+});
+
+test("没有会话的启动失败与取消可以在原任务重新启动", { skip: !dbUrl }, async () => {
+  const { db, machine, task } = await fixture();
+  const old = (await claim(machine))!;
+  assert.equal((await failLease(old.leaseId, machine, "启动失败")).ok, true);
+  assert.equal((await resumeTaskWork(task.id)).ok, true);
+  assert.deepEqual(await pendingConversation(task.id, null), []);
+  const next = (await claim(machine))!;
+  assert.equal(next.task.id, task.id);
+  assert.equal(next.task.sessionId, null);
+  await db.prepare("UPDATE tasks SET stage='cancelled',paused_at=? WHERE id=?").bind(Date.now(), task.id).run();
+  assert.equal((await resumeTaskWork(task.id)).ok, true);
+  assert.equal((await getTask(task.id))?.paused_at, null);
+  assert.equal((await claim(machine))?.task.id, task.id);
+});
+
+test("方案驳回后把原因投递给原会话，新版本不能沿用旧审批", { skip: !dbUrl }, async () => {
+  const { db, machine, task, sid } = await fixture();
+  const old = (await claim(machine))!;
+  await ingestEvents(sid, old.leaseId, machine, []);
+  await db.prepare("UPDATE tasks SET stage='plan_reviewing' WHERE id=?").bind(task.id).run();
+  await db.prepare("INSERT INTO task_plan_rounds(task_id,round,phase,revision,updated_at) VALUES (?,1,'awaiting_review',2,?)").bind(task.id, Date.now()).run();
+  assert.equal((await decidePlan(task.id, "reject", "请加上验证方式", 2, 1)).ok, true);
+  assert.equal((await getTask(task.id))?.stage, "rejected");
+  assert.equal((await resumeTaskWork(task.id)).ok, true);
+  const next = (await claim(machine, [], true))!;
+  assert.equal(next.task.sessionId, sid);
+  assert.equal(next.task.round, 1);
+  assert.deepEqual(next.task.technicalPlan, { required: true, phase: "analyzing", revision: 3, documentUrl: null });
+  assert.match((await undeliveredInbox(sid, 0, "work"))[0].body ?? "", /驳回原因：请加上验证方式/);
+  assert.equal((await decidePlan(task.id, "approve", "", 2, 1)).ok, false);
+});
+
+test("发布尝试报错后在当前轮重试原 PR，审核驳回后回到原会话继续修改", { skip: !dbUrl }, async () => {
+  const { db, machine, task, sid } = await fixture();
+  const old = (await claim(machine))!;
+  await ingestEvents(sid, old.leaseId, machine, []);
+  await db.prepare("UPDATE tasks SET stage='failed',pr_number=7,pr_url='https://example.com/pr/7',approved_sha='abcdef0',merge_sha='1234567' WHERE id=?").bind(task.id).run();
+  assert.equal((await resumeTaskWork(task.id)).ok, false);
+  assert.equal((await retryPublishTask(task.id)).ok, true);
+  const next = (await claim(machine))!;
+  assert.deepEqual([next.task.round, next.task.job, next.task.sessionId, next.task.prNumber, next.task.mergeSha], [1, "publish", sid, 7, "1234567"]);
+  await db.prepare("UPDATE tasks SET stage='reviewing',approved_sha=NULL,merge_sha=NULL WHERE id=?").bind(task.id).run();
+  assert.equal((await rejectTask(task.id, "边界条件需要修正")).ok, true);
+  assert.equal((await resumeTaskWork(task.id)).ok, true);
+  const work = (await claim(machine))!;
+  assert.deepEqual([work.task.round, work.task.job, work.task.sessionId, work.task.prNumber], [1, "work", sid, null]);
+  assert.match((await undeliveredInbox(sid, 0, "work"))[0].body ?? "", /边界条件需要修正/);
+});
+
+test("旧版恢复卡在无 PR 的待审核时，可以让原会话接着做", { skip: !dbUrl }, async () => {
+  const { db, machine, task, sid } = await fixture();
+  const old = (await claim(machine))!;
+  await ingestEvents(sid, old.leaseId, machine, []);
+  await db.prepare("UPDATE tasks SET stage='reviewing' WHERE id=?").bind(task.id).run();
+  assert.equal((await resumeTaskWork(task.id)).ok, true);
+  const next = (await claim(machine))!;
+  assert.deepEqual([next.task.sessionId, next.task.round, next.task.job], [sid, 1, "work"]);
+  assert.equal((await undeliveredInbox(sid, 0, "work")).length, 1);
 });
