@@ -13,7 +13,7 @@ export async function POST(req: Request) {
     version?: string;
     holding?: string[];
     delivering?: string[];
-    capabilities?: { technicalPlan?: boolean; delivery?: boolean; previewRepair?: boolean };
+    capabilities?: { technicalPlan?: boolean; delivery?: boolean; previewRepair?: boolean; seed?: boolean };
   }>(req);
   if (!body?.daemonId) return fail(400, "需要 daemonId");
   const r = await claim(
@@ -26,6 +26,7 @@ export async function POST(req: Request) {
     Array.isArray(body.delivering) ? body.delivering.filter((x) => typeof x === "string") : [],
     body.version,
     body.capabilities?.previewRepair === true,
+    body.capabilities?.seed === true,
   );
   // 随领取响应带回：用户在页面点了“刷新模型列表”的智能体
   return json({

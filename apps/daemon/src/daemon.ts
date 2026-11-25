@@ -68,6 +68,8 @@ export interface StartInput {
   /** 模型与思考程度（空表示智能体默认） */
   model?: string | null;
   effort?: string | null;
+  /** 从用户已经推送的提交开始；不传则从主分支开始 */
+  startSha?: string;
 }
 
 export class LoopDaemon extends EventEmitter {
@@ -99,6 +101,7 @@ export class LoopDaemon extends EventEmitter {
       taskId: input.taskId,
       mainRef,
       name: input.branchName,
+      startSha: input.startSha,
     });
     const meta = this.store.createSession({
       id: randomUUID(),

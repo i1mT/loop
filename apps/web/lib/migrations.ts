@@ -235,6 +235,10 @@ export const MIGRATIONS: string[][] = [
       next_at BIGINT NOT NULL DEFAULT 0, PRIMARY KEY(task_id,round))`,
   ],
   [`ALTER TABLE machines ADD COLUMN IF NOT EXISTS capabilities JSONB`],
+  [
+    `ALTER TABLE tasks ADD COLUMN IF NOT EXISTS seed_branch TEXT`,
+    `ALTER TABLE tasks ADD COLUMN IF NOT EXISTS seed_sha TEXT`,
+  ],
 ];
 
 

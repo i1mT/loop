@@ -144,17 +144,18 @@ export async function saveBatchSettings(
 }
 
 /**
- * 这条反馈能不能参与合并：方案审核与显式指定智能体是任务级属性，没法并进别人的任务。
+ * 这条反馈能不能参与合并：方案审核、显式指定智能体、以及从本地提交继续的任务，都不能并进别人的任务。
  * 现在每台机器可以有不同的智能体，合并任务无法同时保留“指定智能体”，所以只要指定了就单独处理。
  * 优先级不拦：管理员经 SDK 提交的是紧急，也进池（用户决定）；合成的任务取成员里最高的优先级。
  */
 export function mergeableByAttributes(
-  input: { mergeable?: boolean; planReview?: boolean; agent?: string },
+  input: { mergeable?: boolean; planReview?: boolean; agent?: string; seed?: unknown },
 ): boolean {
   return (
     input.mergeable !== false &&
     !input.planReview &&
-    !input.agent
+    !input.agent &&
+    !input.seed
   );
 }
 

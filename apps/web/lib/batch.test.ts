@@ -24,6 +24,7 @@ test("属性：方案审核、显式指定智能体、勾了“单独处理”�
   assert.equal(mergeableByAttributes({ mergeable: false }), false);
   assert.equal(mergeableByAttributes({ priority: "urgent" } as never), true);
   assert.equal(mergeableByAttributes({ planReview: true }), false);
+  assert.equal(mergeableByAttributes({ seed: { branch: "feat/login", headSha: "a".repeat(40) } }), false);
 });
 
 test("设置校验", () => {

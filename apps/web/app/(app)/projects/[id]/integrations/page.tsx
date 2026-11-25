@@ -1,5 +1,5 @@
 "use client";
-import { ChevronRight, Code2, Globe, Plug, Webhook } from "lucide-react";
+import { Bot, ChevronRight, Code2, Globe, Plug, Webhook } from "lucide-react";
 import Link from "next/link";
 import { useProjectCtx } from "@/components/project/project-context.tsx";
 import { Card } from "@/components/ui/page-header.tsx";
@@ -9,6 +9,7 @@ export default function Integrations() {
   const { project } = useProjectCtx();
   const base = `/projects/${project.id}/integrations`;
   const methods = [
+    { href: `${base}/skill`, icon: Bot, title: "Skill 接入", desc: "把 skill 装进你自己的 AI。方案在本地聊完后，一句话交给 Loop 执行，本地写了一半的代码会先提交上去接着做。" },
     { href: `${base}/api`, icon: Plug, title: "API 接入", desc: "你的服务端用项目密钥调用接口，直接把任务推送进来，并可查询进度。适合工单系统、监控告警、内部工具。" },
     { href: `${base}/sdk`, icon: Code2, title: "SDK 接入", desc: "一行脚本嵌入网站前端。访客点右下角的“反馈”按钮，截图、选元素、写说明，自动附带控制台报错和网络请求。" },
   ];

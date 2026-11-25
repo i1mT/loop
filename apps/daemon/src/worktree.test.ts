@@ -2,7 +2,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { createWorktree, diffAgainstBase, restoreWorktree, startNewRound, syncWithMain } from "./worktree.ts";
+import { createWorktree, diffAgainstBase, fetchSeedCommit, restoreWorktree, startNewRound, syncWithMain } from "./worktree.ts";
 import { git, makeRepo, tempDir } from "./testing/fixtures.ts";
 
 test("为任务创建分支与 worktree，基线是主分支当前提交", async () => {
@@ -146,4 +146,32 @@ test("已通过 merge 解决的历史冲突不能在主分支再次前进时重�
   assert.equal(readFileSync(join(wt.path, "a.txt"), "utf8"), "resolved: task and main\n");
   git(wt.path, "merge-base", "--is-ancestor", resolved, "HEAD");
   assert.equal((await syncWithMain(wt, repo, "main")).state, "up_to_date");
+});
+
+test("从已推送的提交建工作树，基线仍是主分支，diff 包含已经做的文件", async () => {
+  const repo = makeRepo();
+  const origin = tempDir("loopd-origin-");
+  git(origin, "init", "-q", "--bare");
+  git(repo, "remote", "add", "origin", origin);
+  git(repo, "push", "-q", "origin", "main");
+  writeFileSync(join(repo, "partial.txt"), "half\n");
+  git(repo, "add", "-A");
+  git(repo, "commit", "-q", "-m", "partial");
+  const sha = git(repo, "rev-parse", "HEAD").trim();
+  git(repo, "branch", "feat/partial");
+  git(repo, "push", "-q", "origin", "feat/partial");
+  const daemonRepo = tempDir("loopd-daemon-repo-");
+  git(daemonRepo, "init", "-q", "-b", "main");
+  git(daemonRepo, "remote", "add", "origin", origin);
+  git(daemonRepo, "fetch", "-q", "origin", "main");
+  git(daemonRepo, "reset", "--hard", "origin/main");
+  await fetchSeedCommit(daemonRepo, "feat/partial", sha);
+  const wt = await createWorktree({ repo: daemonRepo, dataDir: tempDir("loopd-wt-"), taskId: "seed1", mainRef: "origin/main", startSha: sha });
+  assert.equal(git(wt.path, "rev-parse", "HEAD").trim(), sha);
+  assert.equal(wt.base, git(daemonRepo, "rev-parse", "origin/main").trim());
+  assert.notEqual(wt.base, sha);
+  assert.equal(readFileSync(join(wt.path, "partial.txt"), "utf8"), "half\n");
+  const files = await diffAgainstBase(wt);
+  assert.equal(files.find((f) => f.path === "partial.txt")?.change, "added");
+  await assert.rejects(fetchSeedCommit(daemonRepo, "feat/partial", "d".repeat(40)), /找不到提交/);
 });

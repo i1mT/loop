@@ -4,7 +4,7 @@
 // 网关只通过 HTTP 交互（docs/contracts/daemon-protocol.md）；令牌只从环境变量读取，不写入仓库。
 import { advanceDelivery, type DeliveryStep } from "./delivery.ts";
 import { runEnvironmentTest } from "./delivery-tools/run-test.ts";
-import { DAEMON_CAPABILITIES, compareDaemonVersions, isDeliveryStage, type DeliverySettings, type DeliveryState, type ReleaseTask } from "@loop/core";
+import { DAEMON_CAPABILITIES, compareDaemonVersions, isDeliveryStage, seedInstruction, type DeliverySettings, type DeliveryState, type ReleaseTask, type SeedRef } from "@loop/core";
 import { execFileSync } from "node:child_process";
 import { existsSync, readFileSync } from "node:fs";
 import { hostname } from "node:os";
@@ -22,7 +22,7 @@ import {
   type ProjectCommands,
 } from "./project-commands.ts";
 import { runShell } from "./shell.ts";
-import { git, restoreWorktree, startNewRound, type Worktree } from "./worktree.ts";
+import { fetchSeedCommit, git, restoreWorktree, startNewRound, type Worktree } from "./worktree.ts";
 import { discoverAgents, listClaudeSessions } from "./discovery.ts";
 import { probeAgentOptions, type AgentOptions } from "./agent-options.ts";
 import { BUILTIN_SPECS } from "./agents.ts";
@@ -196,6 +196,9 @@ type Claim = {
     round?: number;
     technicalPlan?: { required: boolean; phase: string };
     attributes?: { planReview?: boolean };
+    /** 用户已经推送的提交。新会话从这里开始，不从主分支重做。 */
+    seedBranch?: string | null;
+    seedSha?: string | null;
   };
 };
 
@@ -896,6 +899,7 @@ export function buildPrompt(
   body: string,
   planFirst = false,
   instructions?: string | null,
+  seed?: SeedRef | null,
 ): string {
   const template = readFileSync(PROMPT_PATH, "utf8");
   const plan = planFirst
@@ -904,7 +908,8 @@ export function buildPrompt(
   const project = instructions?.trim()
     ? `\n\n## 项目说明（项目负责人维护，对这个项目的所有任务都适用）\n${instructions.trim().slice(0, 8000)}`
     : "";
-  return `${template}${project}${plan}\n\n## 任务\n标题：${title}\n\n${body || "（没有补充说明）"}`;
+  const started = seed ? seedInstruction(seed) : "";
+  return `${template}${project}${plan}${started}\n\n## 任务\n标题：${title}\n\n${body || "（没有补充说明）"}`;
 }
 
 /** 最近一轮智能体的回复（交付报告），用作 PR 正文 */
@@ -1111,7 +1116,7 @@ async function startOrReattach(ctx: Ctx, claim: Claim): Promise<void> {
   let forge: Forge;
   try {
     forge = await resolveForge(ctx, t.repoPath);
-    // 确保本机有一份检出（已有路径或在数据目录克隆）并拉取最新；worktree 永远从 origin/<主分支> 建出
+    // 确保本机有一份检出（已有路径或在数据目录克隆）并拉取最新。没有起始提交时，worktree 从 origin/<主分支> 建出
     // 多个任务同时启动智能体时错峰（grok 并发冷启动偶发 Internal error）
     const wait = lastStartAt + START_GAP_MS - Date.now();
     if (wait > 0) await sleep(wait);
@@ -1121,6 +1126,8 @@ async function startOrReattach(ctx: Ctx, claim: Claim): Promise<void> {
       localPath: t.repoPath,
       dataDir: ctx.dataDir,
     });
+    const seed = t.seedBranch && t.seedSha ? { branch: t.seedBranch, headSha: t.seedSha } : null;
+    if (seed) await fetchSeedCommit(repoDir, seed.branch, seed.headSha);
     sid = await d.start({
       taskId: t.id,
       analysisOnly: !!t.technicalPlan?.required,
@@ -1133,10 +1140,12 @@ async function startOrReattach(ctx: Ctx, claim: Claim): Promise<void> {
           t.body,
           !!t.attributes?.planReview && !t.technicalPlan?.required,
           t.instructions,
+          seed,
         ) + (t.technicalPlan?.required ? TECHNICAL_PLAN_INSTRUCTION : ""),
       model: t.model,
       effort: t.effort,
       mainRef: `origin/${t.mainRef}`,
+      startSha: seed?.headSha,
     });
   } catch (e) {
     // 领取后启动失败：必须回报网关释放租约并标记失败，否则会在租约过期后反复重派（死循环）

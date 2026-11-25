@@ -50,6 +50,9 @@ export interface TaskRow {
   round: number;
   /** 归档时间；非空表示已归档（默认列表不显示） */
   archived_at: number | null;
+  /** 用户已经推送的分支与提交；执行从这次提交继续 */
+  seed_branch?: string | null;
+  seed_sha?: string | null;
   created_at: number;
   updated_at: number;
 }
@@ -308,6 +311,8 @@ export interface NewTaskInput {
   sourceRef?: Record<string, unknown>;
   /** 浏览器操作的真实用户；已授权的项目 SDK/API 不传此项。 */
   actorId?: string | null;
+  /** 用户已经推送的提交。任务工作树从这里开始，不从主分支重做。 */
+  seed?: { branch: string; headSha: string } | null;
 }
 
 /** 项目能否接收新任务（手动、SDK、API、合并都走这里）。返回已确认可用的项目 */
@@ -370,6 +375,8 @@ export async function createTask(
     plan_approved: 0,
     round: 1,
     archived_at: null,
+    seed_branch: input.seed?.branch ?? null,
+    seed_sha: input.seed?.headSha ?? null,
     created_at: t,
     updated_at: t,
   };
@@ -378,8 +385,11 @@ export async function createTask(
     source:row.source,sourceRef:row.source_ref,releaseReview:row.release_review,planReview:row.plan_review,
     batchEligible:row.batch_eligible,previewSlot:row.preview_slot,priority:row.priority,at:t,actorId,claim:options.claim,
   });
+  const seedWrite = input.seed
+    ? [db.prepare(`UPDATE tasks SET seed_branch=?, seed_sha=? WHERE id=?`).bind(input.seed.branch, input.seed.headSha, row.id)]
+    : [];
   try {await db.batch([
-    routingLock(db),dispatchAuthorization(db,project.id,input.agent,actorId),insertTask,
+    routingLock(db),dispatchAuthorization(db,project.id,input.agent,actorId),insertTask,...seedWrite,
     db.prepare(`INSERT INTO task_delivery(task_id,round,repo)
       SELECT t.id,t.round,p.github_repo FROM tasks t JOIN projects p ON p.id=t.project_id
       WHERE t.id=? AND p.delivery_settings IS NOT NULL`).bind(row.id),

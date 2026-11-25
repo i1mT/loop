@@ -136,6 +136,8 @@ export default function ApiIntegration() {
             ["releaseReview", "false 则测试通过后自动合并发布。默认 true"],
             ["agent", "指定智能体（必须是项目绑定机器上可用的）。默认用项目绑定的"],
             ["externalRef", "你系统里的引用（工单号等），原样记录，方便对应"],
+            ["idempotencyKey", "可选。同样的值重复提交会回到同一个任务，最长 200，只能是字母、数字和 : . _ -"],
+            ["continuation", "可选。{ branch, headSha }。从已经推送到项目仓库的这次提交继续，不进合并池，也不从主分支重做"],
           ].map(([k, v]) => (
             <div key={k} className="contents">
               <dt className="num text-ink">{k}</dt>

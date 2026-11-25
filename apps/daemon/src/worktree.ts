@@ -1,5 +1,6 @@
 // 任务 worktree：每个任务一个分支与 worktree，不碰用户主工作区。
 // 主分支前进时尝试 merge；工作区脏或冲突则返回结果，由调用方升级为 needs_you。
+import { isSeedBranch } from "@loop/core";
 import { execFile } from "node:child_process";
 import { existsSync, mkdirSync } from "node:fs";
 import { join, resolve } from "node:path";
@@ -19,7 +20,7 @@ export interface Worktree {
 }
 
 /** 同一任务可能重试（前一次失败留下了分支与目录）：分支与目录名加后缀，保证唯一 */
-export async function createWorktree(opts: { repo: string; dataDir: string; taskId: string; mainRef: string; /** 分支与目录名的基础（默认任务 ID）；分支为 loop/<name> */ name?: string }): Promise<Worktree> {
+export async function createWorktree(opts: { repo: string; dataDir: string; taskId: string; mainRef: string; /** 分支与目录名的基础（默认任务 ID）；分支为 loop/<name> */ name?: string; /** 从这次提交开始，基线仍是主分支 */ startSha?: string }): Promise<Worktree> {
   if (!existsSync(opts.repo)) throw new Error(`仓库不存在：${opts.repo}`);
   const root = join(opts.dataDir, "worktrees");
   mkdirSync(root, { recursive: true });
@@ -35,10 +36,27 @@ export async function createWorktree(opts: { repo: string; dataDir: string; task
       )) || existsSync(path);
     if (!taken) {
       const base = (await git(opts.repo, "rev-parse", opts.mainRef)).trim();
-      await git(opts.repo, "worktree", "add", "-b", branch, path, base);
+      const start = opts.startSha ?? base;
+      if (opts.startSha) {
+        const kind = (await git(opts.repo, "cat-file", "-t", `${opts.startSha}^{commit}`).catch(() => "")).trim();
+        if (kind !== "commit") throw new Error(`找不到起始提交 ${opts.startSha.slice(0, 8)}`);
+      }
+      await git(opts.repo, "worktree", "add", "-b", branch, path, start);
       return { path, branch, base };
     }
     name = `${baseName}-${n + 1}`;
+  }
+}
+
+/** 把用户已经推送的分支取回来，并确认记录的提交还在。 */
+export async function fetchSeedCommit(repo: string, branch: string, sha: string): Promise<void> {
+  if (!isSeedBranch(branch) || branch === "main" || branch === "master" || !/^[0-9a-f]{40}$/.test(sha)) {
+    throw new Error("任务记录的起始分支或提交不合法");
+  }
+  await git(repo, "fetch", "origin", `refs/heads/${branch}:refs/remotes/origin/${branch}`);
+  const kind = (await git(repo, "cat-file", "-t", `${sha}^{commit}`).catch(() => "")).trim();
+  if (kind !== "commit") {
+    throw new Error(`远端分支 ${branch} 上找不到提交 ${sha.slice(0, 8)}。确认本地已经推送，并且项目用的是同一个仓库。`);
   }
 }
 

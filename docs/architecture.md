@@ -5,7 +5,7 @@ Loop 将协调与执行分开：网关记录事实，本地 daemon 驱动智能�
 ```mermaid
 flowchart TB
   UI[Web 工作台] --> Gateway[网关 · HTTP API]
-  SDK[网站 SDK / 项目 API / 飞书] --> Gateway
+  SDK[网站 SDK / 项目 API / Skill / 飞书] --> Gateway
   Gateway --> PG[(PostgreSQL)]
   Gateway --> R2[(对象存储 · S3 或 R2)]
   Gateway --> Lark[飞书消息与 Wiki]
@@ -27,7 +27,7 @@ flowchart TB
 
 ## 反馈与任务
 
-所有入口调用 `submitFeedback`，首先产生反馈。符合条件的小反馈可以进入项目池；数量达到阈值或管理员手动处理时，合成一个任务、一个会话和一个 PR。
+所有入口调用 `submitFeedback`，首先产生反馈。符合条件的小反馈可以进入项目池；数量达到阈值或管理员手动处理时，合成一个任务、一个会话和一个 PR。Skill 提交如果带了用户已经推送的提交，则单独成任务，工作树从那次提交开始。
 
 反馈来源与任务分离，因此合并后仍能通知原聊天，也能逐条保留可信度声明。没有最长自动等待时间，凑不满时需要手动触发。
 

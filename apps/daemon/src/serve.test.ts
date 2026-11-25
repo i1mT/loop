@@ -30,6 +30,14 @@ test("提示词：项目全局指令放在任务之前；没有指令时不出�
   assert.ok(buildPrompt("t", "b", false, "x".repeat(20000)).length < 20000);
 });
 
+test("提示词：从已有提交继续时写明不要重做", () => {
+  const sha = "c".repeat(40);
+  const text = buildPrompt("接着做", "方案", false, null, { branch: "feat/login", headSha: sha });
+  assert.match(text, /feat\/login/);
+  assert.ok(text.indexOf("已有实现") < text.indexOf("## 任务"));
+  assert.doesNotMatch(buildPrompt("接着做", "方案"), /已有实现/);
+});
+
 
 import { createServer } from "node:http";
 import { once } from "node:events";

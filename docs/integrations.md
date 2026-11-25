@@ -2,6 +2,14 @@
 
 所有接入最终进入同一套反馈与任务流程，优先级、合并、方案审核和代码审核沿用项目规则。
 
+## Skill
+
+项目 → 接入 → Skill 接入。让用户自己的 AI 从网关下载 skill，并在目标仓库写入 `.loop/config.json`（`url` 与项目 API 密钥，不要提交）。
+
+方案在本地聊完后，由 skill 脚本创建任务。脚本会先看工作区：有未提交或未推送的代码时不会创建任务。相关改动要先提交并推到单独分支，任务带上 `continuation`，执行从那次提交继续。聊天里的图片先上传到 `POST /api/v1/uploads`，再写进任务说明。
+
+旧的 loopd 不会领取这种任务。执行机器需要升级到带 `seed` 能力的版本。
+
 ## 项目 API
 
 在项目 → 接入 → API 接入创建项目密钥。密钥只在创建时完整展示一次，数据库保存哈希，可以撤销。服务端调用：
@@ -13,7 +21,7 @@ curl -X POST "$LOOP_URL/api/v1/tasks" \
   -d '{"title":"改进登录页提示","body":"说明背景与验收条件","releaseReview":true}'
 ```
 
-支持 `title`、`body`、`priority`、`planReview`、`releaseReview`、`agent` 与 `externalRef`。反馈可能先进入合并池，此时返回 `feedbackId`、`pooled` 和空 `task`；形成任务后才能查询相应任务。
+支持 `title`、`body`、`priority`、`planReview`、`releaseReview`、`agent`、`externalRef`、`idempotencyKey` 与 `continuation`。`continuation` 为 `{ branch, headSha }` 时，任务不进合并池，守护进程从这次提交创建工作树。反馈可能先进入合并池，此时返回 `feedbackId`、`pooled` 和空 `task`；形成任务后才能查询相应任务。图片用 `POST /api/v1/uploads`，请求体是图片本身，`Content-Type` 为 `image/png`、`image/jpeg`、`image/gif` 或 `image/webp`。
 
 使用 `GET /api/v1/tasks/{id}` 查询本项目的任务。项目密钥不应进入网站前端、公开截图或日志。
 

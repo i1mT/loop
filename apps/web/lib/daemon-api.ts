@@ -42,6 +42,7 @@ export async function claim(
   delivering: string[] = [],
   version?: string,
   supportsPreviewRepair = false,
+  supportsSeed = false,
 ): Promise<{
   task: Record<string, unknown>;
   leaseId: string;
@@ -49,7 +50,7 @@ export async function claim(
 } | null> {
   const db = await getDb();
   const t = now();
-  const capabilities = { technicalPlan: supportsTechnicalPlan, delivery: supportsDelivery };
+  const capabilities = { technicalPlan: supportsTechnicalPlan, delivery: supportsDelivery, seed: supportsSeed };
   // 新版可重跑因旧版未识别测试结论而停住的预览测试。
   const legacyPreviewFailure = supportsPreviewRepair
     ? ` OR (t.stage='preview_test' AND t.error='智能体没有返回明确的测试通过结果' AND d.state->>'previewSha' IS NOT NULL)`
@@ -185,6 +186,8 @@ export async function claim(
       approvedSha: task.approved_sha,
       mergeSha: task.merge_sha,
       round: task.round ?? 1,
+      seedBranch: task.seed_branch ?? null,
+      seedSha: task.seed_sha ?? null,
       technicalPlan: await getTechnicalPlan(db, task.id, task.round ?? 1).then(
         (p) =>
           p
