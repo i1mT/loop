@@ -3,7 +3,9 @@ import { RECOMMENDED_DAEMON_VERSION } from "@/lib/daemon-compatibility.ts";
 import { claim } from "@/lib/daemon-api.ts";
 import { getDb } from "@/lib/db.ts";
 import { pendingProbes } from "@/lib/machines.ts";
+import { pendingSetupChecks } from "@/lib/project-setup.ts";
 import { configuredPublicOrigin } from "@/lib/public-url.ts";
+import { runsExternalIntegrationSweep } from "#loop-runtime-env";
 
 export async function POST(req: Request) {
   const denied = await requireRole(req, "daemon");
@@ -35,5 +37,7 @@ export async function POST(req: Request) {
     publicUrl: configuredPublicOrigin(),
     recommendedVersion: RECOMMENDED_DAEMON_VERSION,
     probe: await pendingProbes(await getDb(), body.daemonId),
+    setup: await pendingSetupChecks(await getDb(), body.daemonId),
+    integrationSweep: runsExternalIntegrationSweep,
   });
 }

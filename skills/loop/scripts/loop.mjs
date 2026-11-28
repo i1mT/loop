@@ -1,8 +1,9 @@
 #!/usr/bin/env node
 // 把已经聊好的方案交给 Loop。先看本地有没有写了一半的代码，再上传图片、创建任务。
 import { createHash } from "node:crypto";
-import { execFile, execFileSync } from "node:child_process";
-import { appendFileSync, existsSync, mkdirSync, readFileSync } from "node:fs";
+import { execFile, execFileSync, spawnSync } from "node:child_process";
+import { appendFileSync, chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { homedir, hostname } from "node:os";
 import { basename, extname, isAbsolute, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
@@ -302,6 +303,192 @@ export async function createTask(cwd, opts, fetchImpl = globalThis.fetch) {
   return data;
 }
 
+export function skillConfigPath(home = homedir()) {
+  return resolve(home, ".config/loop/skill.json");
+}
+
+export function readSkillAccount(home = homedir()) {
+  const file = skillConfigPath(home);
+  if (!existsSync(file)) return { configured: false, error: "还没有登录 Loop。先运行 login，把账号凭证留在本机。" };
+  let json;
+  try {
+    json = JSON.parse(readFileSync(file, "utf8"));
+  } catch {
+    return { configured: false, error: "~/.config/loop/skill.json 不是合法 JSON" };
+  }
+  let url;
+  try {
+    url = new URL(String(json.url ?? ""));
+  } catch {
+    return { configured: false, error: "skill 配置里的 url 不对" };
+  }
+  if ((url.protocol !== "http:" && url.protocol !== "https:") || url.username || url.password) {
+    return { configured: false, error: "skill 配置里的 url 不合法" };
+  }
+  const token = String(json.token ?? "").trim();
+  if (!/^lu_[0-9a-f]{48}$/.test(token)) return { configured: false, error: "skill 配置里的 token 不对，请重新 login" };
+  return { configured: true, url: url.origin, token };
+}
+
+function writeSkillAccount(account, home = homedir()) {
+  const file = skillConfigPath(home);
+  mkdirSync(resolve(file, ".."), { recursive: true, mode: 0o700 });
+  writeFileSync(file, `${JSON.stringify({ url: account.url, token: account.token })}\n`, { mode: 0o600 });
+  chmodSync(file, 0o600);
+}
+
+async function skillApi(account, path, options, fetchImpl) {
+  const response = await fetchImpl(`${account.url}${path}`, {
+    method: options.method ?? "GET",
+    headers: { authorization: `Bearer ${account.token}`, "content-type": "application/json" },
+    ...(options.body == null ? {} : { body: options.body }),
+  });
+  const data = await response.json().catch(() => ({}));
+  if (!response.ok) throw new Error(data.error || `请求失败（${response.status}）`);
+  return data;
+}
+
+export async function loginSkill(opts, fetchImpl = globalThis.fetch, home = homedir()) {
+  let url;
+  try {
+    url = new URL(String(opts.url ?? ""));
+  } catch {
+    throw new Error("需要 --url，例如 http://127.0.0.1:5192");
+  }
+  if (!opts.email || !opts.password) throw new Error("需要 --email，以及 --password 或环境变量 LOOP_SKILL_PASSWORD");
+  const response = await fetchImpl(`${url.origin}/api/skill/login`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ email: opts.email, password: opts.password }),
+  });
+  const data = await response.json().catch(() => ({}));
+  if (!response.ok || !data.token) throw new Error(data.error || `登录失败（${response.status}）`);
+  writeSkillAccount({ url: url.origin, token: data.token }, home);
+  return { ok: true, email: data.email, url: url.origin };
+}
+
+export function githubRepoFromRemote(remote) {
+  const text = String(remote ?? "").trim().replace(/\.git$/, "");
+  const ssh = text.match(/^git@github\.com:([^/\s]+)\/([^/\s]+)$/);
+  if (ssh) return `${ssh[1]}/${ssh[2]}`;
+  try {
+    const url = new URL(text);
+    if (url.hostname !== "github.com") return null;
+    const [owner, name] = url.pathname.split("/").filter(Boolean);
+    return owner && name ? `${owner}/${name.replace(/\.git$/, "")}` : null;
+  } catch {
+    return null;
+  }
+}
+
+function localConnection(file = resolve(homedir(), ".loop-daemon/connection.json")) {
+  if (!existsSync(file)) return null;
+  try {
+    return JSON.parse(readFileSync(file, "utf8"));
+  } catch {
+    return null;
+  }
+}
+
+export async function installMachine(opts, deps = {}) {
+  const home = deps.home ?? homedir();
+  const account = readSkillAccount(home);
+  if (!account.configured) throw new Error(account.error);
+  const readConnection = deps.readConnection ?? (() => localConnection());
+  const existing = readConnection();
+  if (existing?.gateway && existing.machineId) {
+    const gateway = new URL(existing.gateway).origin;
+    if (gateway === account.url) return { ok: true, already: true, machineId: existing.machineId, gateway };
+    throw new Error(`这台电脑已经连着 ${gateway}。先断开原来的连接，再安装到 ${account.url}`);
+  }
+  const pairing = await skillApi(account, "/api/machines/pairings", { method: "POST", body: JSON.stringify({ name: opts.name || hostname() }) }, deps.fetchImpl ?? globalThis.fetch);
+  const command = ["connect", "--gateway", account.url, "--code", pairing.code];
+  const spawned = (deps.spawn ?? spawnSync)(deps.loopdBin ?? "loopd", command, { encoding: "utf8", timeout: 30_000 });
+  if (spawned.error) {
+    return { ok: false, pending: true, command: `loopd ${command.join(" ")}`, error: "没有找到 loopd。先安装守护进程，再执行 command。" };
+  }
+  if (spawned.status !== 0) throw new Error((spawned.stderr || spawned.stdout || "连接机器失败").toString().trim());
+  return { ok: true, already: false, machineId: readConnection()?.machineId ?? pairing.machineId ?? null, gateway: account.url };
+}
+
+export async function listMachines(deps = {}) {
+  const account = readSkillAccount(deps.home ?? homedir());
+  if (!account.configured) throw new Error(account.error);
+  const data = await skillApi(account, "/api/machines", { method: "GET" }, deps.fetchImpl ?? globalThis.fetch);
+  return {
+    ok: true,
+    machines: (data.machines ?? []).map((machine) => ({
+      id: machine.id,
+      name: machine.name,
+      online: machine.online,
+      agents: (machine.agents ?? []).filter((agent) => agent.installed && agent.acp).map((agent) => ({
+        kind: agent.kind,
+        model: agent.defaultModel ?? null,
+        effort: agent.defaultEffort ?? null,
+      })),
+    })),
+  };
+}
+
+export async function configureMachine(opts, deps = {}) {
+  const account = readSkillAccount(deps.home ?? homedir());
+  if (!account.configured) throw new Error(account.error);
+  if (!opts.machine || !opts.agent) throw new Error("需要 --machine 和 --agent");
+  const fetchImpl = deps.fetchImpl ?? globalThis.fetch;
+  if (opts.model != null || opts.effort != null) {
+    await skillApi(account, `/api/machines/${encodeURIComponent(opts.machine)}/agents/${encodeURIComponent(opts.agent)}`, {
+      method: "PATCH",
+      body: JSON.stringify({ model: opts.model ?? null, effort: opts.effort ?? null }),
+    }, fetchImpl);
+  }
+  if (opts.project) {
+    const listed = await skillApi(account, "/api/projects", { method: "GET" }, fetchImpl);
+    const project = (listed.projects ?? []).find((item) => item.id === opts.project);
+    if (!project) throw new Error("没有这个项目");
+    const bindings = (project.bindings ?? []).map((binding) => binding.machineId === opts.machine
+      ? { ...binding, agent: opts.agent, model: opts.model ?? binding.model ?? null, effort: opts.effort ?? binding.effort ?? null }
+      : binding);
+    if (!bindings.some((binding) => binding.machineId === opts.machine)) throw new Error("这个项目没有绑定这台机器");
+    await skillApi(account, `/api/projects/${encodeURIComponent(opts.project)}`, { method: "PATCH", body: JSON.stringify({ bindings }) }, fetchImpl);
+  }
+  return { ok: true, machine: opts.machine, agent: opts.agent, model: opts.model ?? null, effort: opts.effort ?? null };
+}
+
+export async function createSkillProject(cwd, opts, deps = {}) {
+  const home = deps.home ?? homedir();
+  const account = readSkillAccount(home);
+  if (!account.configured) throw new Error(account.error);
+  if (!opts.name?.trim()) throw new Error("需要 --name");
+  const fetchImpl = deps.fetchImpl ?? globalThis.fetch;
+  let repo = opts.repo?.trim();
+  if (!repo) {
+    repo = githubRepoFromRemote((await git(cwd, ["remote", "get-url", "origin"])).trim());
+    if (!repo) throw new Error("origin 不是 GitHub 仓库。用 --repo owner/name 指定");
+  }
+  const machines = await listMachines({ home, fetchImpl });
+  const machine = machines.machines.find((item) => item.id === opts.machine) ?? (!opts.machine ? machines.machines[0] : null);
+  if (!machine) throw new Error(opts.machine ? "没有这台机器" : "还没有机器。先运行 machine install");
+  const agent = opts.agent ?? machine.agents[0]?.kind;
+  if (!agent) throw new Error("这台机器上没有可用的智能体。先装好 claude、codex、pi 或 opencode，再设置。");
+  const localId = (deps.readConnection ?? localConnection)()?.machineId ?? null;
+  const created = await skillApi(account, "/api/projects", {
+    method: "POST",
+    body: JSON.stringify({
+      name: opts.name.trim(),
+      githubRepo: repo,
+      ...(opts.main ? { mainRef: opts.main } : {}),
+      bindings: [{ machineId: machine.id, agent, localPath: machine.id === localId ? cwd : null, model: opts.model ?? null, effort: opts.effort ?? null }],
+    }),
+  }, fetchImpl);
+  const project = created.project;
+  const key = await skillApi(account, `/api/projects/${project.id}/api-keys`, { method: "POST", body: JSON.stringify({ name: "skill" }) }, fetchImpl);
+  const root = await repoRoot(cwd);
+  await ensureExcluded(root);
+  mkdirSync(resolve(root, ".loop"), { recursive: true });
+  writeFileSync(resolve(root, ".loop/config.json"), `${JSON.stringify({ url: account.url, key: key.secret }, null, 2)}\n`, { mode: 0o600 });
+  return { ok: true, projectId: project.id, name: project.name, githubRepo: repo, machineId: machine.id, agent, config: ".loop/config.json" };
+}
+
 function arg(args, name) {
   const index = args.indexOf(name);
   return index >= 0 ? args[index + 1] : null;
@@ -356,7 +543,46 @@ async function main() {
     }
     return;
   }
-  throw new Error("用法：inspect | prepare | upload | create");
+  if (command === "login") {
+    const result = await loginSkill({
+      url: arg(args, "--url"),
+      email: arg(args, "--email"),
+      password: arg(args, "--password") ?? process.env.LOOP_SKILL_PASSWORD,
+    });
+    process.stdout.write(`${JSON.stringify(result, null, 2)}\n`);
+    return;
+  }
+  if (command === "machines") {
+    process.stdout.write(`${JSON.stringify(await listMachines(), null, 2)}\n`);
+    return;
+  }
+  if (command === "machine" && args[0] === "install") {
+    process.stdout.write(`${JSON.stringify(await installMachine({ name: arg(args, "--name") }), null, 2)}\n`);
+    return;
+  }
+  if (command === "machine" && args[0] === "config") {
+    process.stdout.write(`${JSON.stringify(await configureMachine({
+      machine: arg(args, "--machine"),
+      agent: arg(args, "--agent"),
+      model: arg(args, "--model"),
+      effort: arg(args, "--effort"),
+      project: arg(args, "--project"),
+    }), null, 2)}\n`);
+    return;
+  }
+  if (command === "project" && args[0] === "create") {
+    process.stdout.write(`${JSON.stringify(await createSkillProject(cwd, {
+      name: arg(args, "--name"),
+      repo: arg(args, "--repo"),
+      machine: arg(args, "--machine"),
+      agent: arg(args, "--agent"),
+      model: arg(args, "--model"),
+      effort: arg(args, "--effort"),
+      main: arg(args, "--main"),
+    }), null, 2)}\n`);
+    return;
+  }
+  throw new Error("用法：login | machines | machine install | machine config | project create | inspect | prepare | upload | create");
 }
 
 const calledDirectly = process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url);

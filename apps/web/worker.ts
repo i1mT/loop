@@ -1,4 +1,5 @@
-// HTTP 与持久后台任务共用同一个 Worker；定时扫描确保请求结束或进程重启后仍能继续。
+// 写入接口成功后顺手补做飞书、方案同步和反馈补建。
+// 没有新的写入时，由连到这个网关的 daemon 每 10 分钟唤醒一次，不再用定时任务把数据库一直叫醒。
 import app from "vinext/server/fetch-handler";
 import { runIntegrationsSafely } from "./lib/runtime/integrations.ts";
 
@@ -19,12 +20,5 @@ export default {
       ctx.waitUntil(runIntegrationsSafely());
     }
     return response;
-  },
-  scheduled(
-    _controller: ScheduledController,
-    _env: unknown,
-    ctx: ExecutionContext,
-  ): void {
-    ctx.waitUntil(runIntegrationsSafely());
   },
 };

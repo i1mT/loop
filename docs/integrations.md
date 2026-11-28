@@ -4,7 +4,7 @@
 
 ## Skill
 
-项目 → 接入 → Skill 接入。让用户自己的 AI 从网关下载 skill，并在目标仓库写入 `.loop/config.json`（`url` 与项目 API 密钥，不要提交）。
+项目 → 接入 → Skill 接入。页面给出安装、登录、安装机器、创建项目、设置智能体和提交任务的命令。登录凭证在 `~/.config/loop/skill.json`，项目密钥在仓库的 `.loop/config.json`，两者都不要提交。
 
 方案在本地聊完后，由 skill 脚本创建任务。脚本会先看工作区：有未提交或未推送的代码时不会创建任务。相关改动要先提交并推到单独分支，任务带上 `continuation`，执行从那次提交继续。聊天里的图片先上传到 `POST /api/v1/uploads`，再写进任务说明。
 

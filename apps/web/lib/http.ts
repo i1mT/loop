@@ -6,6 +6,7 @@ import { getEnv } from "./env.ts";
 import { sessionUser } from "./auth-server.ts";
 import { foreignResource, loadRequestSpace } from "./spaces.ts";
 import { getDb } from "./db.ts";
+import { authenticateUserToken, validUserToken } from "./user-token.ts";
 
 export function json(data: unknown, status = 200, headers?: Record<string, string>): Response {
   return new Response(JSON.stringify(data), { status, headers: { "content-type": "application/json; charset=utf-8", ...headers } });
@@ -26,6 +27,7 @@ export async function authRole(req: Request): Promise<"admin" | "daemon" | null>
   const t = bearer(req);
   if (t) {
     if (env.LOOP_ADMIN_TOKEN && t === env.LOOP_ADMIN_TOKEN) return "admin";
+    if (validUserToken(t) && await authenticateUserToken(await getDb(), t)) return "admin";
     if (canonicalPath(req)?.startsWith("/api/daemon/") && await authenticateDaemon(await getDb(), req, t, env.LOOP_DAEMON_TOKEN)) return "daemon";
     return null;
   }
@@ -39,6 +41,8 @@ async function pinSpace(req: Request): Promise<Response | null> {
   let userId: string | null = null;
   if (!token) {
     userId = (await sessionUser(req.headers, requestOrigin(req.headers, req.headers.get("host") ?? new URL(req.url).host)))?.id ?? null;
+  } else if (token && validUserToken(token)) {
+    userId = await authenticateUserToken(await getDb(), token);
   } else if (token === getEnv().LOOP_ADMIN_TOKEN) {
     // 本地网关换成云端令牌转发，并用 x-loop-user 带上登录邮箱
     const email = req.headers.get("x-loop-user")?.trim().toLowerCase();

@@ -12,6 +12,7 @@ import { useToast } from "@/components/ui/toast.tsx";
 import { ApiError, apiPatch, apiPost, mutate } from "@/lib/client-api.ts";
 import { projectBindings } from "@/lib/routing/view.ts";
 import { MachinePoolEditor } from "@/components/project/machine-pool-editor.tsx";
+import { SetupStatus } from "@/components/project/setup-status.tsx";
 
 
 /** 项目设置：基本信息，以及每台机器用哪个智能体、模型与思考程度。 */
@@ -69,6 +70,7 @@ export default function ProjectSettings() {
 
   return (
     <div className="grid gap-6">
+      <SetupStatus project={project} machines={machines} />
       <Card>
         <h2 className="border-b border-line px-4 py-3 text-[15px] font-semibold">基本信息</h2>
         <form

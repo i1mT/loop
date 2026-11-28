@@ -1,10 +1,10 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { assess, createTask, prepare } from "./loop.mjs";
+import { assess, createSkillProject, createTask, githubRepoFromRemote, installMachine, loginSkill, prepare } from "./loop.mjs";
 
 const key = `lp_${"ab".repeat(24)}`;
 
@@ -84,6 +84,45 @@ test("图片会上传并写进任务说明；已推送但不相关的提交必�
   assert.match(payload.body, /api\/files\/img\.png/);
   assert.equal(ignored.ok, true);
   assert.equal((await assess(dir)).images[0], "note.png");
+});
+
+test("登录只把凭证写进本机配置，结果里没有 token", async () => {
+  const home = mkdtempSync(join(tmpdir(), "skill-home-"));
+  const token = `lu_${"cd".repeat(24)}`;
+  const result = await loginSkill({ url: "http://127.0.0.1:5192", email: "user@example.com", password: "secret" }, async () => ({ ok: true, status: 201, json: async () => ({ ok: true, email: "user@example.com", token }) }), home);
+  assert.equal(result.ok, true);
+  assert.equal(JSON.stringify(result).includes(token), false);
+  assert.equal(readFileSync(join(home, ".config/loop/skill.json"), "utf8").includes(token), true);
+});
+
+test("识别 GitHub 远程地址，并在已经连上网关时不重复安装机器", async () => {
+  assert.equal(githubRepoFromRemote("git@github.com:acme/app.git"), "acme/app");
+  assert.equal(githubRepoFromRemote("https://github.com/acme/app"), "acme/app");
+  const home = mkdtempSync(join(tmpdir(), "skill-home-"));
+  mkdirSync(join(home, ".config/loop"), { recursive: true });
+  writeFileSync(join(home, ".config/loop/skill.json"), JSON.stringify({ url: "http://127.0.0.1:5192", token: `lu_${"ab".repeat(24)}` }));
+  const installed = await installMachine({}, { home, readConnection: () => ({ gateway: "http://127.0.0.1:5192", machineId: "m-1", token: "lm_secret" }), fetchImpl: async () => { throw new Error("不应该请求"); } });
+  assert.equal(installed.already, true);
+  assert.equal(installed.machineId, "m-1");
+});
+
+test("创建项目后把项目密钥写入仓库配置", async () => {
+  const dir = setup();
+  const home = mkdtempSync(join(tmpdir(), "skill-home-"));
+  mkdirSync(join(home, ".config/loop"), { recursive: true });
+  writeFileSync(join(home, ".config/loop/skill.json"), JSON.stringify({ url: "http://127.0.0.1:9", token: `lu_${"ef".repeat(24)}` }));
+  const calls = [];
+  const fetchImpl = async (url, init) => {
+    calls.push({ url: String(url), method: init.method });
+    if (String(url).endsWith("/api/machines")) return { ok: true, json: async () => ({ machines: [{ id: "m-1", name: "电脑", online: true, agents: [{ kind: "claude", installed: true, acp: true, defaultModel: null, defaultEffort: null }] }] }) };
+    if (String(url).endsWith("/api/projects")) return { ok: true, json: async () => ({ project: { id: "p1", name: "示例" } }) };
+    return { ok: true, json: async () => ({ secret: `lp_${"12".repeat(24)}` }) };
+  };
+  const result = await createSkillProject(dir, { name: "示例", repo: "acme/app", machine: "m-1" }, { home, fetchImpl, readConnection: () => null });
+  assert.equal(result.projectId, "p1");
+  assert.equal(result.agent, "claude");
+  assert.equal(calls.map((call) => call.method).join(","), "GET,POST,POST");
+  assert.match(readFileSync(join(dir, ".loop/config.json"), "utf8"), /lp_1212/);
 });
 
 test("密钥文件一旦被跟踪就拒绝创建", async () => {

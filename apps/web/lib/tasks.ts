@@ -5,6 +5,7 @@ import { projectAccessSql, projectManageSql } from "./routing/access.ts";
 import { dispatchInsert, dispatchAuthorization } from "./routing/dispatch.ts";
 // 任务：创建时一次定好全部属性；之后智能体只读（见 @loop/core 的 validateAgentPatch）。
 import { parseDeliverySettings } from "./delivery-settings.ts";
+import { requestSetupChecks } from "./project-setup.ts";
 import type { DeliverySettings, Stage } from "@loop/core";
 import { getDb, newId, now } from "./db.ts";
 import { validateBinding } from "./machines.ts";
@@ -77,6 +78,8 @@ export interface ProjectRow {
   local_path: string | null;
   /** 项目全局指令：任务开始时与任务内容一起发给智能体 */
   instructions: string | null;
+  /** 机器对仓库、分支和流水线的检查结果，按机器存 */
+  setup_checks?: unknown;
   archived_at: number | null;
   /** 所属空间。任务、反馈都跟着项目走。 */
   space_id: string | null;
@@ -156,6 +159,7 @@ export async function createProject(
     );
   try {await db.batch([routingLock(db),...bindingAuthorization(db,bindings,spaceId,input.actorId),insert,...bindingWrites(db,row.id,bindings),...bindings.map(binding=>db.prepare(`INSERT INTO space_machines(space_id,machine_id,created_at) VALUES(?,?,?) ON CONFLICT DO NOTHING`).bind(spaceId,binding.machineId,now()))]);}
   catch(error){if((error as {code?:string}).code==='22012')throw new Error("没有这台机器的使用权限");throw error;}
+  await requestSetupChecks(db, row.id, bindings.map((binding) => binding.machineId));
   return {...row,bindings,binding_revision:0};
 }
 
@@ -237,6 +241,9 @@ export async function updateProject(
   const visibleRequested=changed?requested:[];
   try {await db.batch([routingLock(db),...auth,...fullAuth,revision,...(changed?bindingAuthorization(db,visibleRequested,cur.space_id!,actorId):[]),update,...(changed?bindingWrites(db,id,bindings):[]),...bindings.map(binding=>db.prepare(`INSERT INTO space_machines(space_id,machine_id,created_at) VALUES(?,?,?) ON CONFLICT DO NOTHING`).bind(cur.space_id,binding.machineId,now()))]);}
   catch(error){if((error as {code?:string}).code==='22012')throw new Error("项目配置已变化或没有使用权限，请刷新后重试");throw error;}
+  if (patch.githubRepo !== undefined || patch.deliverySettings !== undefined || patch.mainRef !== undefined || changed) {
+    await requestSetupChecks(db, id, bindings.map((binding) => binding.machineId));
+  }
   return (await getProject(id))!;
 }
 

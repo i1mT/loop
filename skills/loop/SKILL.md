@@ -9,6 +9,29 @@ description: 把已经和用户聊完的技术方案提交到 Loop 执行。用�
 
 脚本在本技能目录的 `scripts/loop.mjs`。在用户仓库里执行它，不要自己拼 curl。例如：`node "<本技能目录>/scripts/loop.mjs" inspect`。
 
+## 还没有机器或项目时
+
+先登录，再安装这台电脑，然后创建项目。登录凭证写在 `~/.config/loop/skill.json`，不要提交，也不要打印 token。
+
+```bash
+node "<本技能目录>/scripts/loop.mjs" login --url http://127.0.0.1:5192 --email user@example.com --password "$LOOP_SKILL_PASSWORD"
+node "<本技能目录>/scripts/loop.mjs" machine install --name 我的电脑
+node "<本技能目录>/scripts/loop.mjs" machines
+node "<本技能目录>/scripts/loop.mjs" project create --name 示例 --repo owner/name --machine <机器 id> --agent claude
+```
+
+`machine install` 发现这台电脑已经连着同一个网关时，不会重新连接。没有 `loopd` 时，结果里的 `command` 就是还要执行的连接命令。
+
+`project create` 会把项目 API 密钥写入仓库的 `.loop/config.json`。之后交任务用这个文件，不要把密钥读出来。
+
+设置这台机器默认使用的模型、思考程度，以及项目绑定的智能体：
+
+```bash
+node "<本技能目录>/scripts/loop.mjs" machine config --machine <机器 id> --agent claude --model <模型> --effort high --project <项目 id>
+```
+
+`--model` 和 `--effort` 必须来自 `machines` 结果里这台机器实际有的选项。没有探测过时先不要猜。
+
 ## 配置
 
 项目接入页创建 API 密钥。在仓库根目录写 `.loop/config.json`，不要提交：

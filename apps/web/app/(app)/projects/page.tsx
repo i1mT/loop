@@ -12,6 +12,7 @@ import { stageInfo } from "@/lib/status.ts";
 import { timeAgo } from "@/lib/format.ts";
 import type { MachineItem, ProjectItem, TaskItem } from "@/lib/types.ts";
 import { AgentName } from "@/components/agent/agent-icon.tsx";
+import { SetupStatus } from "@/components/project/setup-status.tsx";
 import { bindingAgents, projectBindings } from "@/lib/routing/view.ts";
 
 export default function ProjectsPage() {
@@ -75,7 +76,10 @@ export default function ProjectsPage() {
                   <Link href={`/projects/${p.id}`} className="group flex flex-wrap items-center gap-x-6 gap-y-1 px-4 py-3.5 transition-colors hover:bg-canvas/60">
                     <div className="min-w-0 flex-1 basis-56">
                       <div className="truncate font-medium group-hover:underline group-hover:underline-offset-2">{p.name}</div>
-                      <div className="num mt-0.5 truncate text-xs text-ink-2">{p.github_repo ?? "未设置仓库"}</div>
+                      <div className="mt-1 flex items-center gap-2">
+                        <span className="num truncate text-xs text-ink-2">{p.github_repo ?? "未设置仓库"}</span>
+                        <SetupStatus project={p} machines={machines.data?.machines ?? []} compact />
+                      </div>
                     </div>
                     <div className="flex items-center gap-2 text-[13px] text-ink-2">
                       <span className={`size-2 rounded-full ${online ? "bg-ok" : "bg-ink-3"}`} aria-hidden />

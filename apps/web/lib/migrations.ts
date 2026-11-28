@@ -239,6 +239,13 @@ export const MIGRATIONS: string[][] = [
     `ALTER TABLE tasks ADD COLUMN IF NOT EXISTS seed_branch TEXT`,
     `ALTER TABLE tasks ADD COLUMN IF NOT EXISTS seed_sha TEXT`,
   ],
+  [`ALTER TABLE projects ADD COLUMN IF NOT EXISTS setup_checks JSONB`],
+  [
+    `CREATE TABLE IF NOT EXISTS user_tokens (
+      id TEXT PRIMARY KEY, user_id TEXT NOT NULL, name TEXT NOT NULL,
+      token_hash TEXT NOT NULL UNIQUE, token_prefix TEXT NOT NULL,
+      created_at BIGINT NOT NULL, last_used_at BIGINT, revoked_at BIGINT)`,
+  ],
 ];
 
 

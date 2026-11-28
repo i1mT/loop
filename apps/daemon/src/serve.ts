@@ -24,6 +24,7 @@ import {
 import { runShell } from "./shell.ts";
 import { fetchSeedCommit, git, restoreWorktree, startNewRound, type Worktree } from "./worktree.ts";
 import { discoverAgents, listClaudeSessions } from "./discovery.ts";
+import { checkProjectSetup, type SetupJob } from "./setup-check.ts";
 import { probeAgentOptions, type AgentOptions } from "./agent-options.ts";
 import { BUILTIN_SPECS } from "./agents.ts";
 import {
@@ -51,6 +52,8 @@ export const IDLE_TICK_MS = 60_000;
 /** 会话都在空闲等人（审核、评论）时的间隔：必须明显小于租约 60 秒，才能按时续租约 */
 export const WAITING_TICK_MS = 20_000;
 export const BUSY_TICK_MS = 1000;
+/** 连到 Cloudflare 网关时，补做飞书、方案同步和反馈建任务的间隔。 */
+export const INTEGRATION_SWEEP_MS = 10 * 60_000;
 
 /** 下一轮多久后开始：有会话在运行、等权限、启动中或在发布时要快；只剩空闲会话时放慢；什么都没有时最慢 */
 export function nextTickMs(
@@ -83,6 +86,8 @@ export interface ServeOptions {
   forge?: Forge;
   /** 循环间隔（毫秒） */
   tickMs?: number;
+  /** 后台补做间隔（毫秒）。只在网关要求时使用，默认 10 分钟。 */
+  integrationSweepMs?: number;
   log?: (msg: string) => void;
   signal?: AbortSignal;
   update?: () => Promise<(() => Promise<void>) | null>;
@@ -299,6 +304,7 @@ export async function serve(opts: ServeOptions): Promise<(() => Promise<void>) |
   const beatTimer = setInterval(() => void beat(), 15_000);
   opts.signal?.addEventListener("abort", () => clearInterval(beatTimer));
   let nextUpdateCheck = 0;
+  let nextIntegrationSweep = 0;
   let checkingUpdate = false;
   let restart: (() => Promise<void>) | null = null;
   let lastReportedUpdate: string | undefined;
@@ -368,8 +374,10 @@ export async function serve(opts: ServeOptions): Promise<(() => Promise<void>) |
           ok: boolean;
           claim: null | Claim;
           probe?: string[];
+          setup?: SetupJob[];
           publicUrl?: string | null;
           recommendedVersion?: string;
+          integrationSweep?: boolean;
         }>("POST", "/api/daemon/claim", {
           daemonId: opts.daemonId,
           version: LOOPD_VERSION,
@@ -394,6 +402,17 @@ export async function serve(opts: ServeOptions): Promise<(() => Promise<void>) |
         // 用户在页面点了“刷新模型列表”：后台探测，不阻塞领取
         if (r.status === 200 && r.data.probe?.length)
           void probeAgents(r.data.probe);
+        if (r.status === 200 && r.data.setup?.length) {
+          const jobs = r.data.setup;
+          void Promise.all(jobs.map(async (job) => {
+            const items = await checkProjectSetup(job).catch((error: unknown) => [{ id: "access", ok: false, detail: String(error).slice(0, 300) }]);
+            await gw.call("POST", "/api/daemon/setup", { daemonId: opts.daemonId, projectId: job.projectId, items });
+          })).catch(() => undefined);
+        }
+        if (r.status === 200 && r.data.integrationSweep && Date.now() >= nextIntegrationSweep) {
+          nextIntegrationSweep = Date.now() + (opts.integrationSweepMs ?? INTEGRATION_SWEEP_MS);
+          void gw.call("POST", "/api/daemon/integrations", { daemonId: opts.daemonId }).catch(() => undefined);
+        }
         if (c && (!c.task.sessionId || !retiring.has(c.task.sessionId))) {
           if (c.task.job === "publish" || c.task.job === "delivery") startPublish(ctx, c);
           else if (running() < concurrency || c.task.reattach)

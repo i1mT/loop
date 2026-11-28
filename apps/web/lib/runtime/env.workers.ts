@@ -10,5 +10,8 @@ export function rawEnv(): Record<string, unknown> {
 /** 当前是否运行在 Workers 上（用于选择驱动，不代表部署形态）。 */
 export const isWorkersRuntime = true;
 
+/** Cloudflare 没有常驻进程，后台补做由连上来的 daemon 每 10 分钟唤醒。 */
+export const runsExternalIntegrationSweep = true;
+
 /** 请求结束后的后台任务。Workers 交给平台的 waitUntil；Node 端见 env.node.ts。 */
 export const waitUntil = workersWaitUntil as (promise: Promise<unknown>) => void;

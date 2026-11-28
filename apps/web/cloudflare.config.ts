@@ -1,7 +1,7 @@
 // Loop 网关的 Cloudflare 配置（vinext 的 Cloudflare 插件读取这个文件，不要改回 wrangler.jsonc）。
 // 部署参数通过环境配置，本地密钥从 .dev.vars 读取。
 // 令牌与 DATABASE_URL 只通过 Worker Secrets（cf deploy --secrets-file）写入，不入库。
-import { bindings, defineConfig, defineWorker, triggers } from "cf/config";
+import { bindings, defineConfig, defineWorker } from "cf/config";
 
 export default defineConfig({
   accountId: process.env.CLOUDFLARE_ACCOUNT_ID,
@@ -9,7 +9,6 @@ export default defineConfig({
     name: process.env.LOOP_WORKER_NAME ?? "loop",
     domains: process.env.LOOP_DOMAIN ? [process.env.LOOP_DOMAIN] : [],
     entrypoint: "./worker.ts",
-    triggers: [triggers.scheduled({ schedule: "* * * * *" })],
     // 数据库（Neon）在 AWS 新加坡：把 Worker 放到离它近的地方，一次请求里的多次查库就是近距离往返
     placement: { region: "aws:ap-southeast-1" },
     compatibilityDate: "2026-10-16",

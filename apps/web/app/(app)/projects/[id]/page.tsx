@@ -4,6 +4,7 @@ import Link from "next/link";
 import { GitBranch } from "lucide-react";
 import { TaskRows } from "@/components/project/task-rows.tsx";
 import { useProjectCtx } from "@/components/project/project-context.tsx";
+import { SetupStatus } from "@/components/project/setup-status.tsx";
 import { Card } from "@/components/ui/page-header.tsx";
 import { GROUP_LABEL, GROUP_ORDER, stageInfo, type Group } from "@/lib/status.ts";
 
@@ -24,6 +25,7 @@ export default function ProjectOverview() {
 
   return (
     <>
+      <div className="mb-6"><SetupStatus project={p} machines={machines} /></div>
       <Card className="mb-6 p-4">
         <dl className="grid gap-4 sm:grid-cols-2">
           <Fact label="主分支">

@@ -131,6 +131,41 @@ test("任务 PR 使用网关返回的公开地址，daemon 仍通过原地址回
   }
 });
 
+test("只有 Cloudflare 网关要求时，daemon 才触发后台补做", async () => {
+  const controller = new AbortController();
+  const calls: string[] = [];
+  const server = createServer((req, res) => {
+    calls.push(req.url ?? "");
+    if (req.url === "/api/daemon/integrations") controller.abort();
+    const integrationSweep = !req.url?.includes("node");
+    res.writeHead(200, { "content-type": "application/json" });
+    res.end(JSON.stringify({ ok: true, claim: null, integrationSweep }));
+  });
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  const timer = setTimeout(() => controller.abort(), 8_000);
+  try {
+    const { port } = server.address() as { port: number };
+    await serve({
+      gateway: `http://127.0.0.1:${port}`,
+      token: "fixture",
+      daemonId: "fixture",
+      dataDir: tempDir("loopd-sweep-"),
+      specs: { fake: FAKE_SPEC },
+      forge: new FakeForge(),
+      tickMs: 20,
+      integrationSweepMs: 60_000,
+      signal: controller.signal,
+      log: () => {},
+    });
+    assert.equal(calls.filter((url) => url === "/api/daemon/integrations").length, 1);
+  } finally {
+    clearTimeout(timer);
+    server.close();
+    await once(server, "close");
+  }
+});
+
 test("重试发布时，未加入开发循环的原会话也实时回传输出", async () => {
   const forge = new FakeForge();
   const dataDir = tempDir("loopd-pub-forward-");

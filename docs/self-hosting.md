@@ -139,7 +139,7 @@ cd apps/web
 
 首次使用 `cf` 时按 CLI 提示完成 Cloudflare 登录。构建与部署使用 `cloudflare.config.ts`，不要另外增加 `wrangler.jsonc`。
 
-部署后确认域名可以打开登录页，管理员可以登录，机器能够连接。飞书后台恢复依赖每分钟的 scheduled trigger，部署输出中应当出现该计划。`LOOP_PUBLIC_URL` 必须是最终可访问的 HTTPS 根地址。
+部署后确认域名可以打开登录页，管理员可以登录，机器能够连接。Cloudflare 网关没有定时任务；连上来的 daemon 每 10 分钟补做一次飞书通知、方案同步和反馈建任务。Node 部署仍由 `server.mjs` 每分钟自己做，不交给 daemon。`LOOP_PUBLIC_URL` 必须是最终可访问的 HTTPS 根地址。
 
 ## 运行时适配
 

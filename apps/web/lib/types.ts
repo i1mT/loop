@@ -75,6 +75,7 @@ export interface ProjectItem {
   instructions: string | null;
   archived_at: number | null;
   created_at: number;
+  setup_checks?: unknown;
 }
 
 export interface MachineAgent {
