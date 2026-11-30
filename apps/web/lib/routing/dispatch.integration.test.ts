@@ -144,3 +144,65 @@ test("删除机器在事务锁内重新核验绑定；删除完成后不能重�
  assert.equal((await deleteMachine(db,orphan)).ok,true);
  await assert.rejects(()=>createProject({name:"删除后绑定",agent:"grok",githubRepo:"fixture/route",spaceId,actorId:user,bindings:[{machineId:orphan,localPath:null,agent:"grok"}]}));
 });
+
+test("同空间成员可查看各自机器上的任务，并按当前账号筛选", { skip }, async () => {
+  const { db, project, user, spaceId } = await setup(1);
+  const member = `${user}-member`;
+  const other = await setup(1);
+  useDb(db);
+  try {
+    for (const id of [user, member]) {
+      await db.prepare(`INSERT INTO "user"(id,name,email) VALUES(?,?,?)`).bind(id, id, `${id}@example.test`).run();
+    }
+    await db.prepare(`INSERT INTO space_members(space_id,user_id,role,created_at) VALUES(?,?,'member',0)`).bind(spaceId, member).run();
+    const { submitFeedback } = await import("../batch.ts");
+    const mine = (await submitFeedback({ projectId: project.id, title: "空间任务甲", actorId: user, mergeable: false })).task!;
+    const memberProject = await createProject({ name: "成员项目", agent: "grok", githubRepo: "example/member", spaceId, machineId: other.machines[0] });
+    await db.prepare(`UPDATE machines SET owner_user_id=? WHERE id=?`).bind(member, other.machines[0]).run();
+    const theirs = await createTask({ projectId: memberProject.id, title: "空间任务乙", actorId: member });
+    const external = await createTask({ projectId: other.project.id, title: "别的空间" });
+    const unattributed = await createTask({ projectId: project.id, title: "接口任务", source: "api" });
+    const sid = crypto.randomUUID();
+    const envPrompt = `生产环境流水线已成功，版本 example。\n\n${JSON.stringify({ url: "https://example.test", username: "fixture", password: "fixture-password" })}`;
+    await db.prepare(`INSERT INTO sessions(id,task_id,agent,state,created_at,updated_at) VALUES(?,?,'grok','idle',0,0)`).bind(sid, mine.id).run();
+    await db.prepare(`INSERT INTO session_events(session_id,seq,kind,payload,at) VALUES(?,1,'message',?,0)`)
+      .bind(sid, JSON.stringify({ role: "user", text: envPrompt })).run();
+    const { registerHooks } = await import("node:module");
+    process.env.LOOP_ADMIN_TOKEN = "fixture-routing-admin";
+    const hooks = registerHooks({ resolve(specifier, context, next) {
+      if (specifier.startsWith("@/")) return next(new URL(`../../${specifier.slice(2)}`, import.meta.url).href, context);
+      return next(specifier, context);
+    } });
+    try {
+      const list = await import("../../app/api/tasks/route.ts");
+      const session = await import("../../app/api/tasks/[id]/session/route.ts");
+      const details = await import("../../app/api/tasks/[id]/route.ts");
+      const headers = { authorization: "Bearer fixture-routing-admin", "x-loop-space": spaceId, "x-loop-user": `${member}@example.test`, "content-type": "application/json" };
+      const request = (path: string, init?: RequestInit) => new Request(`https://example.test${path}`, { headers, ...init });
+      const all = await list.GET(request("/api/tasks"));
+      assert.equal(all.status, 200);
+      const { tasks } = await all.json() as { tasks: { id: string; canOperate: boolean }[] };
+      assert.deepEqual(tasks.map((task: { id: string }) => task.id).sort(), [mine.id, theirs.id, unattributed.id].sort());
+      assert.equal(tasks.find((task: { id: string }) => task.id === mine.id)?.canOperate, false);
+      assert.equal("execution_path" in tasks[0], false);
+      const filtered = await list.GET(request("/api/tasks?mine=1"));
+      assert.deepEqual((await filtered.json() as { tasks: { id: string }[] }).tasks.map((task) => task.id), [theirs.id]);
+      const resource = (id: string) => ({ params: Promise.resolve({ id }) });
+      const detail = await session.GET(request(`/api/tasks/${mine.id}/session`), resource(mine.id));
+      assert.equal(detail.status, 200);
+      const opened = await detail.json() as { canOperate: boolean; task: { title: string }; events: { payload: { text: string } }[] };
+      assert.equal(opened.canOperate, false);
+      assert.equal(opened.task.title, mine.title);
+      assert.equal("execution_path" in opened.task, false);
+      assert.match(opened.events[0].payload.text, /https:\/\/example\.test/);
+      assert.doesNotMatch(opened.events[0].payload.text, /fixture-password/);
+      assert.equal((await details.PATCH(request(`/api/tasks/${mine.id}`, { method: "PATCH", body: JSON.stringify({ title: "无权限" }) }), resource(mine.id))).status, 403);
+      assert.equal((await session.GET(request(`/api/tasks/${external.id}/session`), resource(external.id))).status, 404);
+    } finally {
+      hooks.deregister();
+    }
+  } finally {
+    await db.close();
+    await other.db.close();
+  }
+});

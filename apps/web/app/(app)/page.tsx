@@ -21,7 +21,11 @@ type Filter = "all" | Group | "pool";
 export default function TasksPage() {
   const toast = useToast();
   const [archivedView, setArchivedView] = useState(false);
-  const { data, error, loading, reload } = useApi<{ tasks: TaskItem[] }>(archivedView ? "/api/tasks?archived=1" : "/api/tasks", { poll: 5000 });
+  const [mine, setMine] = useState(false);
+  const search = new URLSearchParams();
+  if (archivedView) search.set("archived", "1");
+  if (mine) search.set("mine", "1");
+  const { data, error, loading, reload } = useApi<{ tasks: TaskItem[] }>(`/api/tasks${search.size ? `?${search}` : ""}`, { poll: 5000 });
   const pool = useApi<{ pool: GlobalPool }>("/api/pool", { poll: 5000 });
   const [filter, setFilter] = useState<Filter>("all");
   const [picked, setPicked] = useState<Set<string>>(new Set());
@@ -50,7 +54,7 @@ export default function TasksPage() {
   const poolCount = pool.data?.pool.items.length ?? 0;
   const onPool = filter === "pool" && !archivedView;
 
-  const pickable = shown.filter((t) => archivedView || canArchive(t.stage));
+  const pickable = shown.filter((t) => t.canOperate !== false && (archivedView || canArchive(t.stage)));
   const pickedHere = pickable.filter((t) => picked.has(t.id));
   async function batchArchive(archived: boolean) {
     setBatchBusy(true);
@@ -100,6 +104,10 @@ export default function TasksPage() {
           <Archive className="size-3.5" aria-hidden />已归档
         </Button>
         <div className="ml-auto flex min-w-0 flex-wrap items-center gap-2">
+          {!onPool && <Button role="switch" aria-checked={mine} size="sm" variant={mine ? "secondary" : "ghost"} onClick={() => {
+            setMine(!mine);
+            setPicked(new Set());
+          }}>只看我创建的</Button>}
           {projects.length > 1 && (
             <div className="w-40">
               <Picker ariaLabel="按项目筛选" value={project} onChange={setProject}
@@ -139,6 +147,8 @@ export default function TasksPage() {
           <RowsSkeleton />
         ) : error && !data ? (
           <ErrorState message={error.message} onRetry={reload} />
+        ) : tasks.length === 0 && mine ? (
+          <EmptyState title="没有我创建的任务" action={<Button onClick={() => setMine(false)}>查看空间任务</Button>} />
         ) : tasks.length === 0 && archivedView ? (
           <EmptyState icon={<Archive className="size-5" aria-hidden />} title="没有已归档的任务">已结束的任务可以在详情页或这里批量归档，归档后从默认列表隐藏，随时可恢复。</EmptyState>
         ) : tasks.length === 0 ? (
@@ -170,8 +180,8 @@ export default function TasksPage() {
                     <div className="flex w-10 shrink-0 items-center justify-center self-stretch">
                       <CheckboxControl
                         aria-label={`选择：${t.title}`}
-                        disabled={!archivedView && !canArchive(t.stage)}
-                        title={archivedView || canArchive(t.stage) ? undefined : "只有已结束的任务可以归档"}
+                        disabled={t.canOperate === false || (!archivedView && !canArchive(t.stage))}
+                        title={t.canOperate === false ? "需要执行机器的使用权限" : archivedView || canArchive(t.stage) ? undefined : "只有已结束的任务可以归档"}
                         checked={picked.has(t.id)}
                         onCheckedChange={(checked) =>
                           setPicked((s) => {

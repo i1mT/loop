@@ -27,7 +27,7 @@ const VERIFY_LABEL = { passed: "预览通过", pending: "待验证", repairing: 
 
 type PreviousProduction = { round: number; sha: string; result: string | null; run: DeliveryState["productionRun"]; recovery: DeliveryState["recovery"] };
 
-export function DeliveryCard({ task, state, previousProduction, retry, reload }: { task: TaskItem; state: DeliveryState; previousProduction?: PreviousProduction | null; retry?: RetryAction | null; reload: () => void }) {
+export function DeliveryCard({ task, state, canOperate, previousProduction, retry, reload }: { task: TaskItem; state: DeliveryState; canOperate: boolean; previousProduction?: PreviousProduction | null; retry?: RetryAction | null; reload: () => void }) {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [reviewing, setReviewing] = useState<ReleaseRequest | null>(null);
@@ -60,7 +60,7 @@ export function DeliveryCard({ task, state, previousProduction, retry, reload }:
         <span className="num text-xs text-ink-2">{shortSha(release.head)}</span>
       </div>
       <p className="text-xs text-ink-2">{release.tasks.length} 个 Loop 任务随此提交发布</p>
-      {task.stage === "production_review" && !state.productionMerge && <Button size="sm" variant="primary" onClick={() => { setError(null); setReviewing(release); }}>查看发布批次</Button>}
+      {canOperate && task.stage === "production_review" && !state.productionMerge && <Button size="sm" variant="primary" onClick={() => { setError(null); setReviewing(release); }}>查看发布批次</Button>}
     </div>}
     {state.productionMerge && <PipelineRun label="生产部署" run={state.productionRun} sha={state.productionSha ?? state.productionMerge} />}
     {preview && <p className="text-xs text-ink-2">预览测试 · {state.previewPassed ? "通过" : "未通过"}</p>}
@@ -74,7 +74,7 @@ export function DeliveryCard({ task, state, previousProduction, retry, reload }:
     <div className="flex flex-wrap gap-2">
       <LinkButton href={`/tasks/${task.id}/delivery`} size="sm" variant="ghost">查看交付报告 <ArrowUpRight className="size-3.5" aria-hidden /></LinkButton>
     </div>
-    <Dialog open={!!reviewing} onOpenChange={(open) => { if (!open && !busy) setReviewing(null); }} title="确认生产发布" description="合并 dev 到 main 会发布此提交包含的所有改动。">
+    <Dialog open={canOperate && !!reviewing} onOpenChange={(open) => { if (!open && !busy) setReviewing(null); }} title="确认生产发布" description="合并 dev 到 main 会发布此提交包含的所有改动。">
       {reviewing && <div className="grid gap-4">
         <div className="flex items-center justify-between gap-3 rounded-control bg-sunken px-3 py-2 text-[13px]">
           <LinkButton href={reviewing.url} external size="sm">PR/MR #{reviewing.number}</LinkButton>

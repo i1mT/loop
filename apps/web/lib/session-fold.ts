@@ -9,6 +9,15 @@ export interface Ev {
   payload: Record<string, unknown>;
 }
 
+/** 环境测试的内部提示包含登录凭证，浏览器只需显示环境地址。 */
+export function taskEventView<T extends { kind: string; payload: unknown }>(event: T): T {
+  if (event.kind !== "message" || !event.payload || typeof event.payload !== "object") return event;
+  const payload = event.payload as { role?: string; text?: unknown };
+  if (payload.role !== "user" || typeof payload.text !== "string" || !/^(预览|生产)环境流水线已成功，版本 /.test(payload.text)) return event;
+  const text = payload.text.replace(/^\{"url":("(?:[^"\\]|\\.)*"),"username":.*,"password":.*\}$/m, "环境地址：$1");
+  return { ...event, payload: { ...payload, text } };
+}
+
 export interface Pending {
   id: number;
   kind: string;
@@ -21,6 +30,7 @@ export interface SessionResponse {
   daemonUpdate?: { machineId: string; machineName: string; version: string | null; missing: DaemonCapability[] } | null;
   delivery?: { state: DeliveryState; retry?: DeliveryRetry | null; planPhase: string | null; previousProduction?: Awaited<ReturnType<typeof import("./delivery.ts").previousProductionRecovery>> } | null;
   ok: boolean;
+  canOperate?: boolean;
   task: import("./types.ts").TaskItem;
   project: Pick<import("./types.ts").ProjectItem, "id" | "name" | "github_repo"> | null;
   stage: string;

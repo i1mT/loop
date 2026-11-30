@@ -19,6 +19,7 @@ export interface TaskRow {
   execution_snapshot?: number;
   id: string;
   project_id: string;
+  created_by_user_id: string | null;
   title: string;
   body: string;
   agent: string;
@@ -334,12 +335,26 @@ export async function requireOpenProject(
   return project as ProjectRow & { machine_id: string; agent: string };
 }
 
+/** 当前账号身份来自网关认证或飞书的已关联账号。 */
+export function taskCreator(input: Pick<NewTaskInput, "actorId" | "source" | "sourceRef">): string | null {
+  if (input.actorId) return input.actorId;
+  const feishuUser = input.source === "feishu" ? input.sourceRef?.userId : null;
+  return typeof feishuUser === "string" && feishuUser ? feishuUser : null;
+}
+
+/** 工作树路径只用于机器执行。 */
+export function taskView<T extends TaskRow>(task: T): Omit<T, "execution_path"> {
+  const { execution_path: _path, ...view } = task;
+  return view;
+}
+
 export async function createTask(
   input: NewTaskInput,
   options: {
     id?: string;
     statements?: import("./pg.ts").Statement[];
     claim?: { token: string; count: number };
+    createdByUserId?: string | null;
     actorId?: string | null;
   } = {},
 ): Promise<TaskRow> {
@@ -357,6 +372,7 @@ export async function createTask(
   const row: TaskRow = {
     id: options.id ?? newId(),
     project_id: input.projectId,
+    created_by_user_id: options.createdByUserId === undefined ? taskCreator(input) : options.createdByUserId,
     title: input.title,
     body: input.body ?? "",
     agent,
@@ -389,7 +405,7 @@ export async function createTask(
   };
   const insertTask=dispatchInsert(db,{
     id:row.id,projectId:row.project_id,title:row.title,body:row.body,agent:input.agent,
-    source:row.source,sourceRef:row.source_ref,releaseReview:row.release_review,planReview:row.plan_review,
+    source:row.source,sourceRef:row.source_ref,createdByUserId:row.created_by_user_id,releaseReview:row.release_review,planReview:row.plan_review,
     batchEligible:row.batch_eligible,previewSlot:row.preview_slot,priority:row.priority,at:t,actorId,claim:options.claim,
   });
   const seedWrite = input.seed
@@ -417,6 +433,7 @@ type ListedTask = TaskRow & {
   deployment_pending: boolean;
   plan_phase: string | null;
   feedback_count: number;
+  canOperate: boolean;
 };
 
 /** archived：false 只列未归档（默认），true 只列已归档 */
@@ -425,15 +442,21 @@ export async function listTasks(
   archived = false,
   spaceId?: string,
   userId?: string | null,
-): Promise<ListedTask[]> {
-  if(userId===null)return [];
+  mine = false,
+): Promise<Omit<ListedTask, "execution_path">[]> {
+  if (userId === null || (mine && !userId)) return [];
   const db = await getDb();
   const space = spaceId ? " AND p.space_id=?" : "";
-  const access = userId !== undefined ? ` AND EXISTS (SELECT 1 FROM machines m WHERE m.id=t.machine_id AND (m.owner_user_id=? OR EXISTS (SELECT 1 FROM space_machines sm WHERE sm.machine_id=m.id AND sm.space_id=p.space_id AND sm.shared=1)))` : "";
+  const creatorFilter = mine ? " AND t.created_by_user_id=?" : "";
+  const canOperate = userId === undefined ? "true" : `t.machine_id IS NULL OR (m.id IS NOT NULL AND (
+    m.owner_user_id=? OR EXISTS (
+      SELECT 1 FROM space_machines sm WHERE sm.machine_id=m.id AND sm.space_id=p.space_id AND sm.shared=1
+    )))`;
   return (
     await db
       .prepare(
         `SELECT t.*, p.name AS project_name, m.name AS machine_name, plan.phase AS plan_phase,
+           (${canOperate}) AS "canOperate",
            COALESCE(CASE t.stage
              WHEN 'preview_deploy' THEN delivery.state->'previewRun'->>'status'='pending'
              WHEN 'production_deploy' THEN delivery.state->'productionRun'->>'status'='pending'
@@ -444,11 +467,11 @@ export async function listTasks(
          LEFT JOIN machines m ON m.id=t.machine_id
          LEFT JOIN task_plan_rounds plan ON plan.task_id=t.id AND plan.round=t.round
          LEFT JOIN task_delivery delivery ON delivery.task_id=t.id AND delivery.round=t.round
-         WHERE t.archived_at IS ${archived ? "NOT NULL" : "NULL"}${space}${access} ORDER BY t.created_at DESC LIMIT ?`,
+         WHERE t.archived_at IS ${archived ? "NOT NULL" : "NULL"}${space}${creatorFilter} ORDER BY t.created_at DESC LIMIT ?`,
       )
-      .bind(now(), ...(spaceId ? [spaceId] : []), ...(userId !== undefined ? [userId] : []), limit)
+      .bind(...(userId !== undefined ? [userId] : []), now(), ...(spaceId ? [spaceId] : []), ...(mine ? [userId] : []), limit)
       .all<ListedTask>()
-  ).results;
+  ).results.map(taskView);
 }
 
 export async function getTask(id: string): Promise<TaskRow | null> {

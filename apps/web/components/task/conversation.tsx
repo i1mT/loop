@@ -177,7 +177,7 @@ function Items({ items, agent, onAnswer, busy, answering, live }: { items: Item[
   return <>{out}</>;
 }
 
-export function Conversation({ task, events, pending, deliveryRetry, activity, reload, hasMore, loadingOlder, loadOlder }: { task: TaskItem; events: Ev[]; pending: Pending[]; deliveryRetry?: RetryAction | null; activity: TaskProgress["activity"]; reload: () => void; hasMore: boolean; loadingOlder: boolean; loadOlder: () => void }) {
+export function Conversation({ task, canOperate, events, pending, deliveryRetry, activity, reload, hasMore, loadingOlder, loadOlder }: { task: TaskItem; canOperate: boolean; events: Ev[]; pending: Pending[]; deliveryRetry?: RetryAction | null; activity: TaskProgress["activity"]; reload: () => void; hasMore: boolean; loadingOlder: boolean; loadOlder: () => void }) {
   const taskId = task.id;
   const newRound = startsNewRound(task.stage, !!task.merge_sha);
   const sendingAfterPublish = task.stage === "publishing";
@@ -328,10 +328,10 @@ export function Conversation({ task, events, pending, deliveryRetry, activity, r
                   <MessageCircle className="size-[18px]" aria-hidden />
                 </span>
                 <h2 className="text-sm font-semibold">会话还未开始</h2>
-                <p className="max-w-[26rem] text-pretty text-[13px] leading-5 text-ink-2">智能体领取任务后，进度会出现在这里。你可以先发消息补充要求。</p>
+                <p className="max-w-[26rem] text-pretty text-[13px] leading-5 text-ink-2">智能体领取任务后，进度会出现在这里。{canOperate && "你可以先发消息补充要求。"}</p>
               </div>
             )}
-            {items.length > 0 && <Items items={items} agent={task.agent} onAnswer={answer} busy={busy || !activity?.waiting || pending.some((p) => p.kind === "decision")} answering={answering} live={!!activity?.agentRunning} />}
+            {items.length > 0 && <Items items={items} agent={task.agent} onAnswer={answer} busy={!canOperate || busy || !activity?.waiting || pending.some((p) => p.kind === "decision")} answering={answering} live={!!activity?.agentRunning} />}
             {pendingMessages.map((item) => (
               <div key={item.id} className="grid max-w-[90%] min-w-0 justify-self-end gap-1">
                 <p className="whitespace-pre-wrap rounded-xl rounded-br-sm break-words bg-sunken/65 px-3.5 py-2.5 text-sm [overflow-wrap:anywhere]">{item.kind === "decision" ? "已提交选择" : item.body}</p>
@@ -350,8 +350,8 @@ export function Conversation({ task, events, pending, deliveryRetry, activity, r
             {activity.spinning ? <LoaderCircle className="size-3.5 shrink-0 text-signal motion-safe:animate-spin" aria-hidden /> : <Clock3 className="size-3.5 shrink-0 text-ink-3" aria-hidden />}
             {activity.label}
           </div>}
-          {deliveryRetry && <div className="mb-2"><DeliveryRetry taskId={taskId} retry={deliveryRetry} reload={reload} /></div>}
-          <form className="rounded-xl border border-line-strong bg-card transition-colors focus-within:border-ink-3 focus-within:ring-1 focus-within:ring-ink-3/20" onSubmit={(e) => { e.preventDefault(); void send(); }}>
+          {canOperate && deliveryRetry && <div className="mb-2"><DeliveryRetry taskId={taskId} retry={deliveryRetry} reload={reload} /></div>}
+          {canOperate ? <form className="rounded-xl border border-line-strong bg-card transition-colors focus-within:border-ink-3 focus-within:ring-1 focus-within:ring-ink-3/20" onSubmit={(e) => { e.preventDefault(); void send(); }}>
             <Textarea
               unstyled
               aria-label="给智能体的消息"
@@ -372,8 +372,8 @@ export function Conversation({ task, events, pending, deliveryRetry, activity, r
                 {!busy && <Send className="size-3.5" aria-hidden />} 发送
               </Button>
             </div>
-          </form>
-          {sendError && <p id="task-reply-feedback" role="alert" className="mt-2 text-xs text-bad">{sendError}</p>}
+          </form> : <p className="text-xs text-ink-2">可以查看任务。回复和操作需要执行机器的使用权限。</p>}
+          {canOperate && sendError && <p id="task-reply-feedback" role="alert" className="mt-2 text-xs text-bad">{sendError}</p>}
         </div>
       </div>
     </div>

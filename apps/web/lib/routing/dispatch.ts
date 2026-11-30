@@ -4,7 +4,7 @@ import { ONLINE_MS } from "../machines.ts";
 
 export interface DispatchInput {
   id: string; projectId: string; title: string; body: string; agent?: string;
-  source: string | null; sourceRef: string | null;
+  source: string | null; sourceRef: string | null; createdByUserId: string | null;
   releaseReview: number; planReview: number; batchEligible: number; previewSlot: string | null;
   priority: string; at: number; actorId?: string | null;
   claim?: {token: string; count: number};
@@ -36,14 +36,14 @@ export function dispatchInsert(db: Db, input: DispatchInput) {
       CASE WHEN online AND NOT busy THEN 0 WHEN online THEN 1 ELSE 2 END, compatibility,
       CASE WHEN position>=dispatch_cursor THEN 0 ELSE 1 END,position LIMIT 1
     ), inserted AS (
-      INSERT INTO tasks(id,project_id,title,body,agent,model,effort,source,source_ref,machine_id,stage,release_review,plan_review,batch_eligible,preview_slot,priority,created_at,updated_at,execution_path,execution_snapshot)
-      SELECT ?,?,?,?,s.agent,s.default_model,s.default_effort,?,?,s.machine_id,'queued',?,?,?,?,?,?,?,s.local_path,1 FROM selected s
+      INSERT INTO tasks(id,project_id,title,body,agent,model,effort,source,source_ref,machine_id,stage,release_review,plan_review,batch_eligible,preview_slot,priority,created_at,updated_at,execution_path,execution_snapshot,created_by_user_id)
+      SELECT ?,?,?,?,s.agent,s.default_model,s.default_effort,?,?,s.machine_id,'queued',?,?,?,?,?,?,?,s.local_path,1,? FROM selected s
       ${input.claim?`WHERE (SELECT COUNT(*) FROM feedbacks WHERE task_id=?)=?`:""}
       ON CONFLICT(id) DO NOTHING RETURNING id
     ) UPDATE projects SET dispatch_cursor=(SELECT position+1 FROM selected)
       WHERE id=? AND EXISTS(SELECT 1 FROM inserted) RETURNING id`)
     .bind(input.agent??null,input.agent??null,input.agent??null,input.at-ONLINE_MS,input.agent??null,input.projectId,...(input.actorId!==undefined?[input.actorId]:[]),
-      input.id,input.projectId,input.title,input.body,input.source,input.sourceRef,input.releaseReview,input.planReview,input.batchEligible,input.previewSlot,input.priority,input.at,input.at,
+      input.id,input.projectId,input.title,input.body,input.source,input.sourceRef,input.releaseReview,input.planReview,input.batchEligible,input.previewSlot,input.priority,input.at,input.at,input.createdByUserId,
       ...(input.claim?[input.claim.token,input.claim.count]:[]),input.projectId);
 }
 

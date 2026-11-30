@@ -33,6 +33,7 @@ export interface TaskItem {
   feedback_count?: number;
   /** 任务列表附带的当前执行信息。 */
   machine_name?: string | null;
+  canOperate?: boolean;
   lease_active?: boolean;
   deployment_pending?: boolean;
   plan_phase?: string | null;

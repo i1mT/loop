@@ -17,6 +17,7 @@ import {
   createTask,
   getTask,
   requireOpenProject,
+  taskCreator,
   type NewTaskInput,
   type TaskRow,
 } from "./tasks.ts";
@@ -254,7 +255,7 @@ export async function fireBatch(
          RETURNING *`,
       )
       .bind(token, now(), projectId, limit)
-      .all<FeedbackRow>()
+      .all<FeedbackRow & { submission_input: string | null }>()
   ).results.sort((a, b) => a.created_at - b.created_at);
   const release = () =>
     db
@@ -270,6 +271,10 @@ export async function fireBatch(
   }
   try {
     const one = rows.length === 1;
+    const creators = new Set(rows.map((feedback) => taskCreator(feedback.submission_input
+      ? JSON.parse(feedback.submission_input) as NewTaskInput
+      : { source: feedback.source as NewTaskInput["source"], sourceRef: parseRef(feedback.source_ref) })));
+    const createdByUserId = creators.size === 1 ? [...creators][0] : null;
     const task = await createTask(
       one
         ? {
@@ -298,6 +303,7 @@ export async function fireBatch(
       {
         id: `batch_${token.slice(6)}`,
         actorId: opts.actorId,
+        createdByUserId,
         claim: { token, count: rows.length },
         statements: [
           db

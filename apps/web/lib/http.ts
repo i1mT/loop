@@ -56,8 +56,9 @@ async function pinSpace(req: Request): Promise<Response | null> {
   const spaceId = await loadRequestSpace(req, userId);
   const db = await getDb();
   rememberUser(req, userId);
+  const path = canonicalPath(req)!;
+  if (!path.startsWith("/api/machines/") && await foreignResource(db, spaceId, path)) return fail(404, "不存在");
   if (!await machineRequestAllowed(db, req, userId, spaceId)) return fail(403, "这台机器仅限所有者使用，或你没有管理权限");
-  if (!canonicalPath(req)!.startsWith("/api/machines/") && await foreignResource(db, spaceId, canonicalPath(req)!)) return fail(404, "不存在");
   return null;
 }
 

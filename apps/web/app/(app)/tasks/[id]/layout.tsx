@@ -79,6 +79,7 @@ function TaskWorkspace({ id, children }: { id: string; children: ReactNode }) {
 
   const base = `/tasks/${id}`;
   const { task, project } = data;
+  const canOperate = data.canOperate !== false;
   const machineName = machines.data?.machines.find((machine) => machine.id === task.machine_id)?.name;
   const progress = taskProgress(task, data.session, !!data.leaseActive, data.delivery ?? undefined);
   if (error && progress.activity) {
@@ -87,7 +88,7 @@ function TaskWorkspace({ id, children }: { id: string; children: ReactNode }) {
   const { info } = progress;
   const phase = taskPhase(task.stage, data.delivery?.planPhase);
   const running = !error && info.tone === "live";
-  const returnTo = data.delivery ? null : previousTaskStage(task.stage, !!task.merge_sha, !!task.head_sha);
+  const returnTo = !canOperate || data.delivery ? null : previousTaskStage(task.stage, !!task.merge_sha, !!task.head_sha);
   const returnLabel = returnTo === "reviewing" ? "审核" : "开发";
   const rewindQueued = data.pending.some((item) => item.kind === "rewind");
   const rewindDescription = task.stage === "publishing"
@@ -106,7 +107,7 @@ function TaskWorkspace({ id, children }: { id: string; children: ReactNode }) {
         </nav>
         <div className="flex items-start justify-between gap-3">
           <h1 className="min-w-0 max-w-[42ch] text-[clamp(1.5rem,2.3vw,2.1rem)] leading-[1.25] font-semibold tracking-[-0.035em] [overflow-wrap:anywhere]">{task.title}</h1>
-          <TaskActions task={task} reload={reload} onCancel={canCancel(task.stage) ? () => setCancelling(true) : undefined} />
+          {canOperate && <TaskActions task={task} reload={reload} onCancel={canCancel(task.stage) ? () => setCancelling(true) : undefined} />}
         </div>
         <div className="flex flex-wrap items-center gap-x-3 gap-y-2 text-[13px] text-ink-2">
           <TaskStatusPill key={info.label} info={info} phase={phase} running={running} />
@@ -125,7 +126,7 @@ function TaskWorkspace({ id, children }: { id: string; children: ReactNode }) {
         </div>
       </header>
 
-      <Dialog open={cancelling} onOpenChange={setCancelling} title="取消这个任务？" description="智能体会停止工作，已创建的 PR 会被关闭，工作树与分支会被清理。已合并的内容不受影响。">
+      <Dialog open={canOperate && cancelling} onOpenChange={setCancelling} title="取消这个任务？" description="智能体会停止工作，已创建的 PR 会被关闭，工作树与分支会被清理。已合并的内容不受影响。">
         <div className="flex justify-end gap-2">
           <Button onClick={() => setCancelling(false)}>不取消</Button>
           <Button
@@ -209,8 +210,8 @@ function TaskWorkspace({ id, children }: { id: string; children: ReactNode }) {
 
         <aside className="task-workspace-rail grid min-w-0 content-start gap-4" aria-label="任务状态与执行详情">
           <div className="task-workspace-summary min-w-0 empty:hidden">
-            {data.delivery && <DeliveryCard task={task} state={data.delivery.state} previousProduction={data.delivery.previousProduction} retry={path === base ? null : data.delivery.retry} reload={reload} />}
-            {(!data.delivery || (!isDeliveryStage(task.stage) && task.stage !== "published")) && <ReviewCard task={task} progress={progress} checks={checks} reload={reload} />}
+            {data.delivery && <DeliveryCard task={task} state={data.delivery.state} canOperate={canOperate} previousProduction={data.delivery.previousProduction} retry={path === base ? null : data.delivery.retry} reload={reload} />}
+            {canOperate && (!data.delivery || (!isDeliveryStage(task.stage) && task.stage !== "published")) && <ReviewCard task={task} progress={progress} checks={checks} reload={reload} />}
           </div>
           <section className="task-workspace-details min-w-0 border-t border-line px-1 pb-2 pt-4" aria-labelledby="execution-details">
             <h2 id="execution-details" className="mb-3 text-sm font-semibold">执行详情</h2>

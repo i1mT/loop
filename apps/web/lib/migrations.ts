@@ -246,6 +246,20 @@ export const MIGRATIONS: string[][] = [
       token_hash TEXT NOT NULL UNIQUE, token_prefix TEXT NOT NULL,
       created_at BIGINT NOT NULL, last_used_at BIGINT, revoked_at BIGINT)`,
   ],
+  // 从已保存的提交人身份恢复可确认的归属。多人合并和无身份的接入任务没有单一创建人。
+  [
+    `ALTER TABLE tasks ADD COLUMN IF NOT EXISTS created_by_user_id TEXT`,
+    `WITH authors AS (
+       SELECT t.id, COALESCE(NULLIF(f.submission_input::jsonb->>'actorId',''),
+         CASE WHEN f.source='feishu' THEN NULLIF(f.source_ref::jsonb->>'userId','') END) AS user_id
+       FROM tasks t JOIN feedbacks f ON f.task_id=t.id
+       WHERE t.created_by_user_id IS NULL AND (t.source_ref::jsonb->>'restartedFrom') IS NULL
+     ), identified AS (
+       SELECT id,MIN(user_id) AS user_id FROM authors GROUP BY id
+       HAVING COUNT(user_id)=COUNT(*) AND COUNT(DISTINCT user_id)=1
+     ) UPDATE tasks t SET created_by_user_id=i.user_id FROM identified i WHERE t.id=i.id`,
+    `CREATE INDEX IF NOT EXISTS idx_tasks_creator ON tasks(created_by_user_id, created_at DESC) WHERE created_by_user_id IS NOT NULL`,
+  ],
 ];
 
 
