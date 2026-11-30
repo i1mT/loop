@@ -4,6 +4,8 @@ import { getBindingById } from "@/lib/feishu/bindings.ts";
 import { pinEventTenant } from "@/lib/feishu/events.ts";
 import { decodeEvent, unseal } from "@/lib/feishu/crypto.ts";
 import { enqueue } from "@/lib/feishu/jobs/store.ts";
+import { processFeishuCallbackJob } from "@/lib/feishu/jobs/runner.ts";
+import { publicOrigin } from "@/lib/public-url.ts";
 import { fail, json } from "@/lib/http.ts";
 import type { FeishuSecrets } from "@/lib/feishu/bindings.ts";
 import type { MessageEvent } from "@/lib/feishu/jobs/messages.ts";
@@ -37,10 +39,16 @@ async function handleCallback(
   stage("runtime");
   const { waitUntil } = await import("#loop-runtime-env");
   try {
+    const env = getEnv();
+    const encryptionKey = env.FEISHU_ENCRYPTION_KEY ?? "";
+    const wake = (key: string) => waitUntil(
+      Promise.resolve().then(() => processFeishuCallbackJob(db, encryptionKey, publicOrigin(env.LOOP_PUBLIC_URL), key))
+        .catch(() => console.error("feishu_callback_job_wake_failed")),
+    );
     stage("unseal");
     const secrets = await unseal<FeishuSecrets>(
       binding.secrets,
-      getEnv().FEISHU_ENCRYPTION_KEY ?? "",
+      encryptionKey,
       id,
     );
     stage("decode");
@@ -70,6 +78,14 @@ async function handleCallback(
     }
     stage("filter");
     if (!binding.enabled) return json({ ok: true });
+    if (event.header?.event_type === "card.action.trigger") {
+      if (!binding.tenant_verified_at || binding.tenant_key !== event.header.tenant_key || event.header.app_id !== binding.app_id || !event.header.event_id)
+        return fail(403, "应用或企业不匹配");
+      const key = "card-action:" + id + ":" + event.header.event_id;
+      await enqueue(db, id, "question-action", key, event.event);
+      wake(key);
+      return json({ toast: { type: "info", content: "正在处理你的选择" } });
+    }
     if (event.header?.event_type !== "im.message.receive_v1")
       return json({ ok: true });
     const message = event.event as unknown as MessageEvent;
@@ -103,13 +119,9 @@ async function handleCallback(
         )
         .bind(Date.now(), id)
         .run();
-    await enqueue(
-      db,
-      id,
-      "inbox",
-      `message:${id}:${message.message.message_id}`,
-      message,
-    );
+    const key = `message:${id}:${message.message.message_id}`;
+    await enqueue(db, id, "inbox", key, message);
+    wake(key);
     // 机器人不回复时先看这个时间：区分“消息没送到”和“送到了但处理失败”。
     waitUntil(
       db

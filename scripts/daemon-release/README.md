@@ -34,7 +34,9 @@ pnpm run build
 node scripts/daemon-release/build.mjs /tmp/loop-release darwin-arm64,darwin-x64,linux-arm64,linux-x64
 ```
 
-版本来自 daemon 的 package.json 与当前 Git commit。Node 固定为 24.13.0，下载时校验 Node 官方 SHASUMS256。最终安装包 SHA-256 写入 manifest.json，客户端在解压前校验。
+修改便携包里的代码或依赖时，提高 `apps/daemon/package.json` 的版本。CI 对比 PR 基准或推送前的提交，打包也会检查。可以运行 `pnpm run check:daemon-version <基准提交>` 预先验证。最终版本包含该版本号和 Git 提交，发布脚本要求新版安装包的版本号高于线上版本。
+
+Node 固定为 24.13.0，下载时校验 Node 官方 SHASUMS256。最终安装包 SHA-256 写入 manifest.json，客户端在解压前校验。
 
 先部署含 `/api/daemon-releases/*` 的网关，再上传安装包。涉及 daemon 的改动应随网关一起发布安装包，便携版从安装包清单发现新版本。发布使用管理员服务端令牌；普通登录账号不能上传可执行文件。发布脚本以 8 MiB 分片、最多 4 路并发写入 R2，使用 `.upload-progress.json` 保留已成功分片。中断后重新执行同一条命令继续上传；已经完成且摘要相同的对象通过 HEAD 核验后跳过。所有对象成功后才切换清单。生产配置在维护者本机 `~/.config/loop/loop.env`，不要将配置复制到安装包。
 

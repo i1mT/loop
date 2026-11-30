@@ -30,6 +30,7 @@ export type PermissionAnswer = { optionId: string } | "cancelled";
 
 export interface OpenOptions {
   cwd: string;
+  signal?: AbortSignal;
   onUpdate: (sessionId: string, update: acp.SessionUpdate) => void;
   onPermission: (params: acp.RequestPermissionRequest) => Promise<PermissionAnswer>;
 }
@@ -57,6 +58,7 @@ export class AgentConn {
   }
 
   static async open(spec: AgentSpec, opts: OpenOptions): Promise<AgentConn> {
+    opts.signal?.throwIfAborted();
     const env = { ...process.env, ...spec.env };
     for (const k of spec.stripEnv ?? []) delete env[k];
     // detached：让智能体自成进程组，取消时可整组终止
@@ -97,12 +99,22 @@ export class AgentConn {
       conn.exitSignal = signal;
       conn.resolveExit();
     });
-    await ready;
-    const init = (await conn.cx.request("initialize", { protocolVersion: 1, clientCapabilities: {} })) as {
-      agentCapabilities?: { loadSession?: boolean; sessionCapabilities?: { resume?: unknown } };
-    };
-    conn.caps = { loadSession: init.agentCapabilities?.loadSession === true, resumeSession: !!init.agentCapabilities?.sessionCapabilities?.resume };
-    return conn;
+    const abort = () => void conn.close();
+    opts.signal?.addEventListener("abort", abort, { once: true });
+    void conn.exited.then(() => opts.signal?.removeEventListener("abort", abort));
+    try {
+      await ready;
+      opts.signal?.throwIfAborted();
+      const init = (await conn.cx.request("initialize", { protocolVersion: 1, clientCapabilities: {} })) as {
+        agentCapabilities?: { loadSession?: boolean; sessionCapabilities?: { resume?: unknown } };
+      };
+      conn.caps = { loadSession: init.agentCapabilities?.loadSession === true, resumeSession: !!init.agentCapabilities?.sessionCapabilities?.resume };
+      return conn;
+    } catch (error) {
+      opts.signal?.removeEventListener("abort", abort);
+      if (child.pid !== undefined) await conn.close();
+      throw error;
+    }
   }
 
   get isAlive(): boolean {

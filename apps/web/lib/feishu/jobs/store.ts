@@ -38,7 +38,7 @@ export async function enqueueReply(
   chatId: string,
   text: string,
   key: string,
-  context?: { taskId?: string; round?: number; card?: unknown; replyInThread?: boolean },
+  context?: { taskId?: string; round?: number; card?: unknown; questionIds?: string[]; questionId?: string; replyInThread?: boolean },
 ): Promise<void> {
   return enqueue(db, bindingId, "reply", key, {
     messageId,
@@ -47,12 +47,12 @@ export async function enqueueReply(
     ...context,
   });
 }
-export async function claimJob(db: Db): Promise<Job | null> {
+export async function claimJob(db: Db, dedupeKey?: string): Promise<Job | null> {
   const time = Date.now();
   return db
     .prepare(
-      `UPDATE feishu_jobs SET state='running',locked_until=?,lock_token=?,attempts=attempts+1 WHERE id=(SELECT j.id FROM feishu_jobs j JOIN space_feishu_bindings b ON b.id=j.binding_id WHERE b.enabled=1 AND ((j.state='pending' AND j.next_at<=?) OR (j.state='running' AND j.locked_until<?)) ORDER BY j.created_at LIMIT 1 FOR UPDATE OF j SKIP LOCKED) RETURNING feishu_jobs.*`,
+      `UPDATE feishu_jobs SET state='running',locked_until=?,lock_token=?,attempts=attempts+1 WHERE id=(SELECT j.id FROM feishu_jobs j JOIN space_feishu_bindings b ON b.id=j.binding_id WHERE b.enabled=1 ${dedupeKey === undefined ? '' : 'AND j.dedupe_key=?'} AND ((j.state='pending' AND j.next_at<=?) OR (j.state='running' AND j.locked_until<?)) ORDER BY j.created_at LIMIT 1 FOR UPDATE OF j SKIP LOCKED) RETURNING feishu_jobs.*`,
     )
-    .bind(time + 120000, crypto.randomUUID(), time, time)
+    .bind(time + 120000, crypto.randomUUID(), ...(dedupeKey === undefined ? [] : [dedupeKey]), time, time)
     .first<Job>();
 }

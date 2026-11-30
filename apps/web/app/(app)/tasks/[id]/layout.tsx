@@ -19,7 +19,7 @@ import { TaskProvider } from "@/components/task/task-context.tsx";
 import { useToast } from "@/components/ui/toast.tsx";
 import { shortSha, timeAgo } from "@/lib/format.ts";
 import { fold } from "@/lib/session-fold.ts";
-import { canCancel, EFFORT_LABEL, hasLegacySessionTimeout, previousTaskStage, SESSION_STATE_LABEL, taskPhase, taskProgress } from "@/lib/status.ts";
+import { canCancel, EFFORT_LABEL, hasLegacySessionTimeout, isPlanning, previousTaskStage, SESSION_STATE_LABEL, taskPhase, taskProgress } from "@/lib/status.ts";
 import { useSession } from "@/lib/use-session.ts";
 import type { MachineItem } from "@/lib/types.ts";
 import { AgentName } from "@/components/agent/agent-icon.tsx";
@@ -86,9 +86,10 @@ function TaskWorkspace({ id, children }: { id: string; children: ReactNode }) {
     progress.activity = { label: "会话暂未同步", spinning: false };
   }
   const { info } = progress;
-  const phase = taskPhase(task.stage, data.delivery?.planPhase);
+  const planPhase = data.planPhase ?? data.delivery?.planPhase;
+  const phase = taskPhase(task.stage, planPhase);
   const running = !error && info.tone === "live";
-  const returnTo = !canOperate || data.delivery ? null : previousTaskStage(task.stage, !!task.merge_sha, !!task.head_sha);
+  const returnTo = !canOperate || data.delivery ? null : previousTaskStage(task.stage, !!task.merge_sha);
   const returnLabel = returnTo === "reviewing" ? "审核" : "开发";
   const rewindQueued = data.pending.some((item) => item.kind === "rewind");
   const rewindDescription = task.stage === "publishing"
@@ -182,7 +183,7 @@ function TaskWorkspace({ id, children }: { id: string; children: ReactNode }) {
       </Dialog>
 
       {data.daemonUpdate && <div role="status" className="mb-4 flex shrink-0 flex-wrap items-center justify-between gap-2 rounded-control border border-warn/25 bg-warn-soft px-3 py-2.5 text-[13px]">
-        <p className="text-ink">「{data.daemonUpdate.machineName}」的守护进程需要更新{data.daemonUpdate.version ? `（${data.daemonUpdate.version}）` : ""}。更新并重启后，原机器会继续领取这个任务。</p>
+        <p className="text-ink">「{data.daemonUpdate.machineName}」的守护进程{data.daemonUpdate.updateVersion ? `有可用更新 ${data.daemonUpdate.updateVersion}` : "需要更新"}。{data.daemonUpdate.missing.length ? "更新后，原机器可以继续领取这个任务。" : "请在机器空闲时更新。"}</p>
         <Link href={`/machines/${data.daemonUpdate.machineId}#daemon-update`} className="shrink-0 font-medium text-warn underline underline-offset-2">查看更新方法</Link>
       </div>}
       {error && <div role="status" className="mb-4 flex shrink-0 items-center justify-between gap-3 rounded-control border border-warn/25 bg-warn-soft px-3 py-2 text-[13px] text-warn">
@@ -211,7 +212,7 @@ function TaskWorkspace({ id, children }: { id: string; children: ReactNode }) {
         <aside className="task-workspace-rail grid min-w-0 content-start gap-4" aria-label="任务状态与执行详情">
           <div className="task-workspace-summary min-w-0 empty:hidden">
             {data.delivery && <DeliveryCard task={task} state={data.delivery.state} canOperate={canOperate} previousProduction={data.delivery.previousProduction} retry={path === base ? null : data.delivery.retry} reload={reload} />}
-            {canOperate && (!data.delivery || (!isDeliveryStage(task.stage) && task.stage !== "published")) && <ReviewCard task={task} progress={progress} checks={checks} reload={reload} />}
+            {canOperate && (!data.delivery || (!isDeliveryStage(task.stage) && task.stage !== "published")) && <ReviewCard task={task} sessionState={data.session?.state} planning={isPlanning(planPhase, data.review?.planReview)} progress={progress} checks={checks} reload={reload} />}
           </div>
           <section className="task-workspace-details min-w-0 border-t border-line px-1 pb-2 pt-4" aria-labelledby="execution-details">
             <h2 id="execution-details" className="mb-3 text-sm font-semibold">执行详情</h2>

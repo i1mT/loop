@@ -93,6 +93,7 @@ export async function syncAndMerge(ctx: MergeCtx): Promise<MergeOutcome> {
   // 先看 PR 状态：已经合并（例如上次合并后崩溃）就直接继续，不能再同步——主分支里已经有它的 squash 提交，
   // 此时 rebase 会改变提交，被误判成"需要重新审核"。
   let state = await ctx.forge.prInfo(info);
+  if (state.base && state.base !== ctx.mainBranch) return { outcome: "failed", detail: `PR #${ctx.prNumber} 的目标分支不是 ${ctx.mainBranch}` };
   if (state.state === "CLOSED") return { outcome: "failed", detail: `PR #${ctx.prNumber} 已被关闭，未合并` };
   if (state.state === "MERGED") {
     if (!state.mergeSha) return { outcome: "failed", detail: `PR #${ctx.prNumber} 已合并，但拿不到合并提交` };
@@ -132,7 +133,7 @@ export async function cleanupTask(forge: Forge, repoDir: string, wt: Worktree, r
   if (remote === "delete") await forge.deleteRemoteBranch({ repoDir, branch: wt.branch });
 }
 
-/** 驳回或取消任务时关闭 PR/MR。驳回保留远端源分支。 */
+/** 驳回或取消任务时关闭 PR/MR。驳回仍可接着修改，保留本地工作树和远端源分支。 */
 export async function retireBranch(opts: {
   forge: Forge;
   githubRepo: string;
@@ -147,7 +148,7 @@ export async function retireBranch(opts: {
       githubRepo: opts.githubRepo, number: opts.pr.number, comment: `该任务已在 Loop 中被${action}。`, cwd: opts.repoDir,
     }).catch(() => undefined);
   }
-  await cleanupTask(opts.forge, opts.repoDir, opts.wt, opts.stage === "rejected" ? "keep" : "delete");
+  if (opts.stage === "cancelled") await cleanupTask(opts.forge, opts.repoDir, opts.wt, "delete");
 }
 
 /** 在指定提交上读取文件内容（不依赖工作区状态） */

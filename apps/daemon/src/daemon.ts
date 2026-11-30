@@ -10,6 +10,7 @@ import {
   type PermissionAnswer,
   type SessionMcpServers,
 } from "./acp/agent-conn.ts";
+import { openQuestionBridge } from "./human-questions/bridge.ts";
 import { BUILTIN_SPECS } from "./agents.ts";
 import { clearProgress, progressTools } from "./delivery-tools/progress.ts";
 import { readProgress, readReport } from "./delivery-tools/result.ts";
@@ -41,14 +42,23 @@ export class SessionWaitTimeout extends Error {
   }
 }
 
+/** 一轮对话的附加选项：reportDir 指向本轮交接报告目录；allowQuestions 为 false 时不向用户提问。 */
+export interface TurnOptions {
+  reportDir?: string;
+  allowQuestions?: boolean;
+}
+
 interface Live {
   conn: AgentConn;
   wt: Worktree;
   pending: Map<string, (a: PermissionAnswer) => void>;
   cancelRequested: boolean;
+  localStop: boolean;
   closing: boolean;
   turn: Promise<void> | null;
-  queue: { text: string; reportDir?: string }[];
+  queue: { text: string; reportDir?: string; allowQuestions: boolean }[];
+  questionBridge?: Awaited<ReturnType<typeof openQuestionBridge>>;
+  allowQuestions: boolean;
   /** 本轮是否收到过智能体的消息/思考/工具调用（pi-acp 等会把模型报错吞掉，表现为空的 end_turn） */
   turnOutput: boolean;
 }
@@ -67,6 +77,8 @@ export interface StartInput {
   prompt: string;
   analysisOnly?: boolean;
   taskProgressDir?: string;
+  humanQuestions?: boolean;
+  round?: number;
   mainRef?: string;
   /** 模型与思考程度（空表示智能体默认） */
   model?: string | null;
@@ -117,6 +129,8 @@ export class LoopDaemon extends EventEmitter {
       base: wt.base,
       analysisOnly: input.analysisOnly,
       taskProgressDir: input.taskProgressDir,
+      humanQuestions: input.humanQuestions,
+      round: input.round,
       model: input.model ?? null,
       effort: input.effort ?? null,
     });
@@ -124,7 +138,10 @@ export class LoopDaemon extends EventEmitter {
     const { sessionId, configOptions } = await conn.newSession(
       wt.path,
       spec.mode,
-      input.taskProgressDir ? progressTools(input.taskProgressDir) : undefined,
+      [
+        ...(input.taskProgressDir ? progressTools(input.taskProgressDir) : []),
+        ...(this.live.get(meta.id)?.questionBridge?.tools ?? []),
+      ],
     );
     this.store.updateMeta(meta.id, { externalId: sessionId });
     await this.applyConfig(
@@ -173,13 +190,38 @@ export class LoopDaemon extends EventEmitter {
       wt,
       pending: new Map(),
       cancelRequested: false,
+      localStop: false,
       closing: false,
       turn: null,
       queue: [],
+      allowQuestions: false,
       turnOutput: false,
     };
     this.live.set(id, live);
-    conn.exited.then(() => this.onExit(id));
+    conn.exited.then(() => {
+      live.questionBridge?.close();
+      this.onExit(id);
+    });
+    if (this.store.getMeta(id)?.humanQuestions) {
+      try {
+        live.questionBridge = await openQuestionBridge(({ evidence, ...question }) => {
+          const meta = this.store.getMeta(id)!;
+          if (!live.allowQuestions || live.closing || live.cancelRequested || !live.turn)
+            throw new Error("当前轮次未开放业务提问");
+          const round = meta.round ?? 1;
+          if (meta.humanQuestion?.round === round)
+            return "已有待回答的问题（" + meta.humanQuestion.id + "）。请结束本轮，等待答复。";
+          const business = { id: randomUUID(), round, evidence };
+          this.store.append(id, { kind: "needs_you", payload: { ...question, business } });
+          this.store.updateMeta(id, { humanQuestion: { id: business.id, round } });
+          live.turnOutput = true;
+          return "已记录问题（" + business.id + "）。请结束本轮，等待答复。";
+        });
+      } catch (error) {
+        await conn.close();
+        throw error;
+      }
+    }
     return conn;
   }
 
@@ -275,6 +317,24 @@ export class LoopDaemon extends EventEmitter {
     if (live.pending.size === 0) this.setState(id, "running");
   }
 
+  /** 追问可开启一轮调查，原选择题仍等待明确决定。 */
+  replyToQuestion(id: string, inboxId: number, requestId: string, text: string, resolved: boolean): boolean {
+    const meta = this.store.getMeta(id);
+    if (!meta) return false;
+    const round = meta.round ?? 1;
+    const previous = meta.questionReply;
+    const retry = previous?.round === round && previous.inboxId === inboxId;
+    if (retry && previous.completed) return true;
+    if (!this.canStartInboxTurn(id)) return false;
+    if (!retry && (meta.humanQuestion?.id !== requestId || meta.humanQuestion.round !== round)) return false;
+    this.store.updateMeta(id, {
+      questionReply: { inboxId, round, completed: false },
+      ...(resolved && meta.humanQuestion?.id === requestId ? { humanQuestion: undefined } : {}),
+    });
+    this.enqueueTurn(id, text, { allowQuestions: resolved }, inboxId);
+    return false;
+  }
+
   /** 网关消息留在持久收件箱，直到会话能开始下一轮。 */
   canStartInboxTurn(id: string): boolean {
     const live = this.live.get(id);
@@ -282,27 +342,32 @@ export class LoopDaemon extends EventEmitter {
   }
 
   /** 发送用户消息：会话空闲时立即开始新一轮，否则排队到本轮结束后执行 */
-  reply(id: string, text: string, reportDir?: string): void {
+  reply(id: string, text: string, options: TurnOptions = {}): void {
     const live = this.live.get(id);
     if (!live) throw new Error("会话没有在运行，请先 resume");
+    const allowQuestions = options.allowQuestions ?? true;
     if (live.turn) {
-      live.queue.push({ text, reportDir });
+      live.queue.push({ text, reportDir: options.reportDir, allowQuestions });
       return;
     }
-    this.enqueueTurn(id, text, reportDir);
+    this.enqueueTurn(id, text, { reportDir: options.reportDir, allowQuestions });
   }
 
-  private enqueueTurn(id: string, text: string, reportDir?: string): void {
+  private enqueueTurn(id: string, text: string, options: TurnOptions = {}, questionInboxId?: number): void {
     const live = this.live.get(id)!;
     this.setState(id, "running");
-    live.turn = this.runTurn(id, text, reportDir).finally(() => {
+    live.allowQuestions = options.allowQuestions ?? true;
+    live.turn = this.runTurn(id, text, options.reportDir, questionInboxId).finally(() => {
+      live.allowQuestions = false;
       live.turn = null;
       const next = live.queue.shift();
-      if (next !== undefined && this.live.has(id)) this.enqueueTurn(id, next.text, next.reportDir);
+      if (next !== undefined && !live.cancelRequested && this.live.get(id) === live) {
+        this.enqueueTurn(id, next.text, { reportDir: next.reportDir, allowQuestions: next.allowQuestions });
+      }
     });
   }
 
-  private async runTurn(id: string, text: string, reportDir?: string): Promise<void> {
+  private async runTurn(id: string, text: string, reportDir?: string, questionInboxId?: number): Promise<void> {
     const live = this.live.get(id);
     const meta = this.store.getMeta(id);
     if (!live || !meta?.externalId) return;
@@ -310,10 +375,11 @@ export class LoopDaemon extends EventEmitter {
       clearProgress(meta.taskProgressDir);
       this.store.updateMeta(id, { stopReason: null });
     }
-    this.store.append(id, { kind: "message", payload: { role: "user", text } });
+    const userEvent = this.store.append(id, { kind: "message", payload: { role: "user", text } });
     live.turnOutput = false;
     try {
-      const stop = await live.conn.prompt(meta.externalId, text);
+      const instruction = live.allowQuestions && live.questionBridge?.instruction;
+      const stop = await live.conn.prompt(meta.externalId, instruction ? text + "\n\n" + instruction : text);
       const reason = normalizeStop(stop, live.cancelRequested);
       if (reason === "end_turn" && !live.turnOutput && !live.cancelRequested &&
         !(reportDir ? readReport(reportDir) : meta.taskProgressDir && readProgress(meta.taskProgressDir))) {
@@ -329,7 +395,21 @@ export class LoopDaemon extends EventEmitter {
         return;
       }
       this.store.append(id, { kind: "stop", payload: { stopReason: reason } });
-      this.store.updateMeta(id, { stopReason: reason });
+      const questionReply = this.store.getMeta(id)?.questionReply;
+      if (questionInboxId && !live.allowQuestions && reason === "end_turn" && questionReply) {
+        const reply = this.store.read(id, userEvent.seq)
+          .filter(event => event.kind === "message" && event.payload.role === "agent")
+          .map(event => event.kind === "message" ? event.payload.text : "").join("");
+        this.store.append(id, { kind: "question_followup", payload: {
+          inboxId: questionInboxId, round: questionReply.round, text: reply.trim().slice(-6000),
+        } });
+      }
+      this.store.updateMeta(id, {
+        stopReason: reason,
+        ...(questionReply && questionReply.inboxId === questionInboxId && reason === "end_turn"
+          ? { questionReply: { ...questionReply, completed: true } }
+          : {}),
+      });
     } catch (e) {
       // 连接断开的错误可能先于进程 exit 事件到达：先等一小段时间让退出事件落地，再归类
       await Promise.race([
@@ -354,7 +434,7 @@ export class LoopDaemon extends EventEmitter {
     const meta = this.store.getMeta(id);
     if (!live || !meta) return;
     if (live.cancelRequested) {
-      this.setState(id, "cancelled");
+      if (!live.localStop) this.setState(id, "cancelled");
       return;
     }
     for (const f of await diffAgainstBase(live.wt)) {
@@ -364,6 +444,10 @@ export class LoopDaemon extends EventEmitter {
       });
     }
     if (live.pending.size > 0) return; // 仍在等人，状态已是 needs_you
+    if (meta.humanQuestion?.round === (meta.round ?? 1)) {
+      this.setState(id, "needs_you");
+      return;
+    }
     if (meta.analysisOnly) {
       this.setState(id, "idle");
       return;
@@ -452,6 +536,7 @@ export class LoopDaemon extends EventEmitter {
     const meta = this.store.getMeta(id);
     if (!live || !meta?.externalId) return;
     live.cancelRequested = true;
+    live.localStop = opts.local === true;
     for (const [rid, resolve] of live.pending) {
       live.pending.delete(rid);
       resolve("cancelled");
@@ -507,7 +592,10 @@ export class LoopDaemon extends EventEmitter {
     };
     const conn = await this.open(id, this.spec(meta.agent), wt);
     try {
-      await conn.restoreSession(meta.externalId, meta.cwd, mcpServers ?? (meta.taskProgressDir ? progressTools(meta.taskProgressDir) : undefined));
+      await conn.restoreSession(meta.externalId, meta.cwd, [
+        ...(this.live.get(id)?.questionBridge?.tools ?? []),
+        ...(mcpServers ?? (meta.taskProgressDir ? progressTools(meta.taskProgressDir) : [])),
+      ]);
     } catch (error) {
       const live = this.live.get(id)!;
       live.closing = true;
@@ -524,7 +612,7 @@ export class LoopDaemon extends EventEmitter {
       false,
     );
     // 崩溃或等待中的会话：原来的权限请求已经丢失，恢复后仍需人回复才能继续
-    if (meta.state === "needs_you" || meta.state === "crashed")
+    if (meta.state === "needs_you" || meta.state === "crashed" || meta.humanQuestion?.round === (meta.round ?? 1))
       this.setState(id, "needs_you", "恢复后等待你的回复");
     else this.setState(id, "idle", "已恢复");
   }

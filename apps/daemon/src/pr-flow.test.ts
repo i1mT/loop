@@ -212,29 +212,29 @@ test("两个并发任务：各自独立分支与 PR，先后合并后主分支�
 });
 
 for (const stage of ["rejected", "cancelled"] as const) {
-  test(`${stage === "rejected" ? "驳回保留" : "取消删除"}远端分支，关闭 PR 并清理本地`, async () => {
+  test(`${stage === "rejected" ? "驳回保留" : "取消删除"}远端分支，关闭 PR`, async () => {
     const { forge, repoDir, wt, ctx } = await setup();
     const head = commitFile(wt, "a.txt", "x\n", "change");
     const pub = (await publishBranch(ctx()))!;
     const mainBefore = rev(repoDir, "origin/main");
     await retireBranch({ forge, githubRepo: REPO, repoDir, wt, pr: pub.pr, stage });
     assert.equal(forge.prs[0].state, "CLOSED");
-    assert.equal(existsSync(wt.path), false);
-    assert.equal(git(repoDir, "branch", "--list", wt.branch).trim(), "");
+    assert.equal(existsSync(wt.path), stage === "rejected");
+    assert.equal(!!git(repoDir, "branch", "--list", wt.branch).trim(), stage === "rejected");
     assert.equal(forge.remoteHead(wt.branch), stage === "rejected" ? head : null);
     assert.equal(rev(repoDir, "origin/main"), mainBefore);
 
     if (stage === "rejected") {
-      await forge.fetch(repoDir);
-      assert.equal(await restoreWorktree({ repo: repoDir, wt, prNumber: async () => null }), "restored");
+      assert.equal(await restoreWorktree({ repo: repoDir, wt, prNumber: async () => null }), "exists");
       assert.equal(rev(wt.path, "HEAD"), head);
     }
   });
 }
 
-test("驳回时没有 PR（只出过方案）也能收尾", async () => {
+test("驳回时没有 PR 也保留本地未提交改动", async () => {
   const { forge, repoDir, wt } = await setup();
+  writeFileSync(join(wt.path, "pending.txt"), "保留这部分进展");
   await retireBranch({ forge, githubRepo: REPO, repoDir, wt, pr: null, stage: "rejected" });
-  assert.equal(existsSync(wt.path), false);
+  assert.equal(readFileSync(join(wt.path, "pending.txt"), "utf8"), "保留这部分进展");
   assert.equal(forge.prs.length, 0);
 });

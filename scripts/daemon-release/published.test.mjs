@@ -1,6 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { checkPublished, isPackagedPath, parseRelease } from './published.mjs';
+import { requireNewRelease, requireVersionBump } from './version-check.mjs';
 
 const sha = 'a'.repeat(64);
 const line = (version) => `${version} loopd-${version}-darwin-arm64.tar.gz ${sha}`;
@@ -43,4 +44,21 @@ test('无法确认时按过期处理：缺平台、找不到提交、清单损�
   assert.equal(checkPublished({ published: null, localVersion: '0.4.2', changedFiles: [] }).ok, false);
   assert.equal(checkPublished({ published: line('0.4.2-173e908'), localVersion: '0.4.2', changedFiles: null }).ok, false);
   assert.equal(checkPublished({ published: 'garbage', localVersion: '0.4.2', changedFiles: [] }).ok, false);
+});
+
+test('打包文件变化必须提高正式版本号，网页和测试改动可以保留原版本', () => {
+  const code = ['apps/daemon/src/forge.ts', 'apps/web/lib/status.ts'];
+  assert.throws(() => requireVersionBump('0.4.3', '0.4.3', code), /提高 apps\/daemon\/package\.json/);
+  assert.throws(() => requireVersionBump('0.4.3', '0.4.2', code), /提高/);
+  assert.doesNotThrow(() => requireVersionBump('0.4.3', '0.4.4', code));
+  assert.doesNotThrow(() => requireVersionBump('0.4.3', '0.4.3', ['apps/daemon/src/forge.test.ts', 'apps/web/lib/status.ts']));
+});
+
+test('发布拒绝同版本换提交和覆写安装包，允许重复发布完全相同的包', () => {
+  const manifest = (version, sha256 = sha) => ({ 'darwin-arm64': { version, file: `loopd-${version}-darwin-arm64.tar.gz`, sha256 } });
+  const current = manifest('0.4.3-aaaaaaa');
+  assert.throws(() => requireNewRelease(current, manifest('0.4.3-bbbbbbb')), /提高 daemon 版本号/);
+  assert.throws(() => requireNewRelease(current, manifest('0.4.3-aaaaaaa', 'b'.repeat(64))), /提高 daemon 版本号/);
+  assert.doesNotThrow(() => requireNewRelease(current, current));
+  assert.doesNotThrow(() => requireNewRelease(current, manifest('0.4.4-bbbbbbb')));
 });

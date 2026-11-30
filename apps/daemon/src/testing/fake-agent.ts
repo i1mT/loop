@@ -6,7 +6,7 @@
 //   silent                    不输出任何内容就 end_turn（模拟被适配器吞掉的模型报错）
 //   其它                      回显
 import { execFileSync, spawn } from "node:child_process";
-import { existsSync, mkdirSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { randomUUID } from "node:crypto";
 import { Readable, Writable } from "node:stream";
@@ -74,6 +74,31 @@ async function runPrompt(sessionId: string, text: string, client: Client): Promi
     return { stopReason: "end_turn" };
   }
 
+  if (text.includes("fixture-read-project")) {
+    const value = readFileSync(join(cwd, "a.txt"), "utf8").trim();
+    const workingTreeOnly = existsSync(join(cwd, "draft.txt"));
+    await say(client, sessionId, `a.txt:1 ${value}。未提交草稿：${workingTreeOnly ? "有" : "无"}`);
+    return { stopReason: "end_turn" };
+  }
+
+  if (text.startsWith("business-question")) {
+    const server = servers.get(sessionId)?.find((entry) => entry.name === "loop-human");
+    if (!server || !("command" in server)) throw new Error("缺少业务提问工具");
+    const mcp = new McpClient({ name: "fake-agent", version: "1.0.0" });
+    try {
+      await mcp.connect(new StdioClientTransport({ command: server.command, args: server.args }));
+      for (let retry = 0; retry < 2; retry++) {
+        const response = await mcp.callTool({ name: "ask_human", arguments: {
+          question: "是否保留旧导出格式？", evidence: "旧版用固定列序号读取。",
+          options: [{ id: "keep", label: "保留" }, { id: "replace", label: "替换" }],
+        } });
+        if (response.isError) throw new Error(JSON.stringify(response.content));
+      }
+    } finally {
+      await mcp.close();
+    }
+    return { stopReason: "end_turn" };
+  }
   if (process.env.FAKE_DELIVERY === "1") {
     if (text.includes("本轮要求：先形成技术方案")) {
       const plan = ["背景", "目标", "技术实现", "改动点", "验证方式", "风险与回滚"]

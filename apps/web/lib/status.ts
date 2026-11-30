@@ -30,7 +30,7 @@ export const STAGE_INFO: Record<Stage, StageInfo> = {
   production_deploy: { label: "部署生产环境", tone: "live", group: "active", hint: "合入 main 后等待部署流水线" },
   production_test: { label: "生产环境回归测试", tone: "live", group: "active", hint: "生产已部署，智能体正在回归测试" },
   published: { label: "已发布", tone: "ok", group: "done", hint: "PR 已合并，发布完成" },
-  rejected: { label: "已驳回", tone: "idle", group: "closed", hint: "已被驳回，不会再处理" },
+  rejected: { label: "已驳回", tone: "idle", group: "closed", hint: "已停止本次处理，可以让智能体继续修改" },
   failed: { label: "失败", tone: "bad", group: "closed", hint: "执行失败，详情见检查与活动" },
   cancelled: { label: "已取消", tone: "idle", group: "closed", hint: "已取消" },
 };
@@ -46,22 +46,38 @@ export const canArchive = isFinished;
 export const canEditBody = (s: Stage): boolean => ["received", "batched", "held", "queued"].includes(s);
 /** 失败、驳回、取消：可以用同样的内容重新开始（新建副本） */
 export const canRestart = (s: Stage): boolean => ["rejected", "failed", "cancelled"].includes(s);
-/** 取消、驳回、失败的任务（本机还有它的会话记录时）：人可以改回“待审核”，由守护进程重建工作树并重新推送、创建 PR */
-export const canRestore = (s: Stage): boolean => ["rejected", "failed", "cancelled"].includes(s);
 /** 待审核却还没有 PR（推送或建 PR 失败）：人可以让守护进程立刻重试 */
 export const canRepublish = (s: Stage, hasPr: boolean): boolean => s === "reviewing" && !hasPr;
 /** 已经有 PR（通常已合并）但发布失败：复用原 PR 直接重试发布，不要再走“重建分支 + 新建 PR” */
 export const canRetryPublish = (s: Stage, hasPr: boolean, hasApproved: boolean, hasMerge: boolean): boolean => ["failed", "publish_review", "reviewing"].includes(s) && (hasMerge || (hasPr && hasApproved));
+type RecoveryTask = { stage: Stage; pr_url?: string | null; approved_sha?: string | null; merge_sha?: string | null };
+
+/** 老版恢复可能把没有 PR 的开发任务卡在待审核，仍允许接回原会话。 */
+export function canResumeWork(task: RecoveryTask, sessionState?: string | null): boolean {
+  if (task.stage === "failed") return !canRetryPublish(task.stage, !!task.pr_url, !!task.approved_sha, !!task.merge_sha);
+  if (task.stage === "reviewing") return !task.pr_url && !task.merge_sha;
+  return task.stage === "rejected" || task.stage === "cancelled" || (task.stage === "needs_you" && sessionState === "crashed");
+}
+
+export function isPlanning(planPhase?: string | null, planReview = false): boolean {
+  return planPhase == null ? planReview : ["analyzing", "syncing", "awaiting_review"].includes(planPhase);
+}
+
+export function workResumeLabel(stage: Stage, planning: boolean): string {
+  const step = planning ? "方案" : "开发";
+  return stage === "failed" || stage === "needs_you" ? `重试${step}` : `继续${step}`;
+}
+
 export type ReturnStage = "reviewing" | "development";
 
 /** 已合并的 PR 无法撤回审批，继续开发时保留原会话并另开一轮。 */
 export const startsNewRound = (stage: Stage, merged: boolean): boolean =>
-  stage === "published" || stage === "publish_review" || (merged && (stage === "failed" || stage === "reviewing"));
+  stage === "published" || stage === "publish_review" || (merged && (resumesClosedTask(stage) || stage === "reviewing"));
 
-export function previousTaskStage(stage: Stage, merged: boolean, hasHead: boolean): ReturnStage | null {
-  if (stage === "approved" || stage === "publishing" || (stage === "failed" && (hasHead || merged))) return "reviewing";
+export function previousTaskStage(stage: Stage, merged: boolean): ReturnStage | null {
+  if (stage === "approved" || stage === "publishing") return "reviewing";
   if ((stage === "published" || stage === "publish_review") && merged) return "reviewing";
-  if (startsNewRound(stage, merged)) return "development";
+  if (stage !== "failed" && startsNewRound(stage, merged)) return "development";
   if (stage === "reviewing" || stage === "plan_reviewing") return "development";
   return null;
 }
@@ -269,3 +285,7 @@ export const PLAN_PHASE_LABEL: Record<string, string> = {
   analyzing: "正在分析方案", syncing: "正在保存方案", awaiting_review: "等待方案审核",
   implementing: "正在实现", completed: "已经完成", failed: "需要处理",
 };
+
+export function canPause(stage: Stage) {
+  return stage === "queued" || stage === "running" || stage === "needs_you";
+}

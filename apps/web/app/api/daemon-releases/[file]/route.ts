@@ -1,18 +1,17 @@
 import { getEnv } from "@/lib/env.ts";
 import { fail, json, readJson } from "@/lib/http.ts";
+import { clearDaemonReleaseCache, readDaemonReleases, releaseKey as key, releaseTarget, type DaemonReleaseManifest } from "@/lib/daemon-releases.ts";
 import type { UploadedPart } from "@/lib/object-store.ts";
 
 const validFile = (name: string) => name === "manifest.json" || /^loopd-[a-zA-Z0-9.-]+-(darwin|linux)-(arm64|x64)\.tar\.gz$/.test(name);
-const key = (file: string) => `daemon-releases/${file}`;
 
 export async function GET(req: Request, { params }: { params: Promise<{ file: string }> }) {
   const { file } = await params;
   const files = getEnv().FILES;
   if (file === "latest") {
     const target = new URL(req.url).searchParams.get("target") ?? "";
-    if (!/^(darwin|linux)-(arm64|x64)$/.test(target)) return fail(400, "不支持的平台");
-    const manifest = await files.get(key("manifest.json"));
-    const data = manifest ? await new Response(manifest.body).json<Record<string, { version: string; file: string; sha256: string }>>() : {};
+    if (!releaseTarget.test(target)) return fail(400, "不支持的平台");
+    const data = await readDaemonReleases(files);
     const release = data[target];
     if (!release) return fail(404, "该平台的安装包尚未发布");
     return new Response(`${release.version} ${release.file} ${release.sha256}\n`, { headers: { "content-type": "text/plain", "cache-control": "no-store" } });
@@ -65,10 +64,11 @@ export async function PUT(req: Request, { params }: { params: Promise<{ file: st
   if (!validFile(file) || !req.body) return fail(400, "文件无效");
   const bucket = getEnv().FILES;
   if (file === "manifest.json") {
-    const data = await readJson<Record<string, { version: string; file: string; sha256: string }>>(req);
-    if (!data || Object.entries(data).some(([target, value]) => !/^(darwin|linux)-(arm64|x64)$/.test(target) || !/^[a-zA-Z0-9.-]+$/.test(value.version) || !validFile(value.file) || !/^[a-f0-9]{64}$/.test(value.sha256))) return fail(400, "发布清单无效");
+    const data = await readJson<DaemonReleaseManifest>(req);
+    if (!data || Object.entries(data).some(([target, value]) => !releaseTarget.test(target) || !/^[a-zA-Z0-9.-]+$/.test(value.version) || !validFile(value.file) || !/^[a-f0-9]{64}$/.test(value.sha256))) return fail(400, "发布清单无效");
     for (const value of Object.values(data)) if (!await bucket.head(key(value.file))) return fail(409, "请先上传全部安装包");
     await bucket.put(key(file), JSON.stringify(data), { httpMetadata: { contentType: "application/json" } });
+    clearDaemonReleaseCache(bucket);
     return json({ ok: true });
   }
   const url = new URL(req.url);

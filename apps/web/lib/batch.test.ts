@@ -62,8 +62,8 @@ test("合并后继续开发开启新一轮，发布结果可退回审核", () =>
   assert.equal(startsNewRound("published", true), true);
   assert.equal(startsNewRound("failed", true), true);
   assert.equal(startsNewRound("failed", false), false);
-  assert.equal(previousTaskStage("approved", false, true), "reviewing");
-  assert.equal(previousTaskStage("publish_review", true, true), "reviewing");
-  assert.equal(previousTaskStage("reviewing", true, true), "development");
-  assert.equal(previousTaskStage("publishing", true, true), "reviewing");
+  assert.equal(previousTaskStage("approved", false), "reviewing");
+  assert.equal(previousTaskStage("publish_review", true), "reviewing");
+  assert.equal(previousTaskStage("reviewing", true), "development");
+  assert.equal(previousTaskStage("publishing", true), "reviewing");
 });

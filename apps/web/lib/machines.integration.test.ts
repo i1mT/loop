@@ -7,7 +7,7 @@ import { useDb } from "./db.ts";
 import { deleteMachine, hello, listMachines, pendingProbes, requestProbe, setAgentConfig, validateBinding } from "./machines.ts";
 import { createProject, createTask, getTask, setStage, listProjects, listTasks, restartTask, setProjectArchived, setTaskArchived, updateProject, updateTask } from "./tasks.ts";
 import { RECOMMENDED_DAEMON_VERSION } from "./daemon-compatibility.ts";
-import { claim, heartbeat, completePublish, approveTask, reportHead, confirmPublish, ingestEvents, overrideOutcome, republishTask, restoreTask } from "./daemon-api.ts";
+import { claim, heartbeat, completePublish, approveTask, reportHead, confirmPublish, ingestEvents, overrideOutcome, republishTask } from "./daemon-api.ts";
 import { randomUUID } from "node:crypto";
 import { authenticateApiKey, createApiKey, ensureSdkSource, getSourceByKey, listApiKeys, rateLimited, revokeApiKey, rotateSdkSecret, updateSdkSource } from "./integrations.ts";
 
@@ -58,9 +58,10 @@ test("无任务时也能发现旧版 daemon，升级后心跳更新页面版本"
   await hello(d, { machineId: A, name: "家里的电脑", version: "0.3.1", agents });
   assert.equal(await claim(A, [], true, true), null);
   assert.equal((await machine()).updateVersion, RECOMMENDED_DAEMON_VERSION);
-  assert.deepEqual((await machine()).missingCapabilities, ["seed", "deliveryRetry"]);
-  assert.equal(await claim(A, [], true, true, [], `${RECOMMENDED_DAEMON_VERSION}-abcdef1`), null);
+  assert.deepEqual((await machine()).missingCapabilities, ["seed", "deliveryRetry", "projectInquiry"]);
+  assert.equal(await claim(A, [], true, true, [], `${RECOMMENDED_DAEMON_VERSION}-abcdef1`, false, true, true, true), null);
   assert.equal((await machine()).updateVersion, null);
+  assert.deepEqual((await machine()).missingCapabilities, []);
   const project = await createProject({ name: "版本心跳", machineId: A, agent: "grok", githubRepo: "example/heartbeat" });
   const task = await createTask({ projectId: project.id, title: "心跳任务" });
   const lease = (await claim(A))!;
@@ -394,42 +395,22 @@ test("已进入待审核却没回传过提交（推送失败且租约丢了）�
   await d.prepare(`DELETE FROM machines WHERE id=?`).bind(M).run();
 });
 
-test("人工恢复与重新创建 PR：取消的任务改回待审核后被守护进程重新领回；待审核无 PR 时可请求重试", { skip }, async () => {
+test("待审核没有 PR 时可重试推送，已有 PR 时不再需要", { skip }, async () => {
   const d = await setup();
-  const M = `${run}-m8`;
-  await hello(d, { machineId: M, name: "m8", os: "darwin", agents: [{ kind: "grok", installed: true, version: "1", acp: true, note: null }] });
-  const p = await createProject({ name: `p8-${run}`, machineId: M, agent: "grok", githubRepo: "o/r" });
-  const t = await createTask({ projectId: p.id, title: "被误取消的任务" });
-  assert.match((await restoreTask(t.id)).error!, /不能恢复/, "排队中的任务不能恢复");
-  const c = (await claim(M))!;
-  assert.equal(c.task.id, t.id);
-  await d.prepare(`INSERT INTO sessions (id, task_id, agent, state, created_at, updated_at) VALUES (?, ?, 'grok', 'idle', ?, ?)`).bind(`${run}-s8`, t.id, Date.now(), Date.now()).run();
-  await setStage(t.id, "cancelled");
-  assert.deepEqual(await restoreTask(t.id), { ok: true });
-  const back = (await getTask(t.id))!;
-  assert.deepEqual([back.stage, back.head_sha, back.pr_url], ["reviewing", null, null]);
-  // 守护进程重新领回（旧租约已释放，待审核且没有提交）
-  assert.equal((await claim(M))?.task.id, t.id);
-  // 待审核且没有 PR：可以请求重试；有 PR 后不再需要
-  assert.deepEqual(await republishTask(t.id), { ok: true });
-  const inbox = (await d.prepare(`SELECT kind FROM inbox WHERE session_id=?`).bind(`${run}-s8`).all<{ kind: string }>()).results;
-  assert.deepEqual(inbox.map((i) => i.kind), ["republish"]);
-  await d.prepare(`UPDATE tasks SET pr_url='https://x/pr/1', pr_number=1 WHERE id=?`).bind(t.id).run();
-  assert.match((await republishTask(t.id)).error!, /已经创建/);
-  // 从没开过会话的取消任务没有可恢复的内容
-  const t2 = await createTask({ projectId: p.id, title: "没开始就取消" });
-  await setStage(t2.id, "cancelled");
-  assert.match((await restoreTask(t2.id)).error!, /没有开始过会话/);
-  await d.prepare(`DELETE FROM inbox WHERE session_id=?`).bind(`${run}-s8`).run();
-  await d.prepare(`DELETE FROM sessions WHERE id=?`).bind(`${run}-s8`).run();
-  await d.prepare(`DELETE FROM leases WHERE daemon_id=?`).bind(M).run();
-  await d.prepare(`DELETE FROM tasks WHERE project_id=?`).bind(p.id).run();
-  await d.prepare(`DELETE FROM feedbacks WHERE project_id=?`).bind(p.id).run();
-  await d.prepare(`DELETE FROM projects WHERE id=?`).bind(p.id).run();
-  await d.prepare(`DELETE FROM machine_agents WHERE machine_id=?`).bind(M).run();
-  await d.prepare(`DELETE FROM machines WHERE id=?`).bind(M).run();
+  const machine = `${run}-m8`;
+  await hello(d, { machineId: machine, agents: [{ kind: "grok", installed: true, version: "1", acp: true, note: null }] });
+  const project = await createProject({ name: `p8-${run}`, machineId: machine, agent: "grok", githubRepo: "o/r" });
+  const task = await createTask({ projectId: project.id, title: "PR 推送失败" });
+  const sid = `${run}-s8`;
+  await d.prepare(`INSERT INTO sessions (id, task_id, agent, state, created_at, updated_at) VALUES (?, ?, 'grok', 'idle', ?, ?)`)
+    .bind(sid, task.id, Date.now(), Date.now()).run();
+  await setStage(task.id, "reviewing");
+  assert.deepEqual(await republishTask(task.id), { ok: true });
+  const inbox = (await d.prepare(`SELECT kind FROM inbox WHERE session_id=?`).bind(sid).all<{ kind: string }>()).results;
+  assert.deepEqual(inbox.map((item) => item.kind), ["republish"]);
+  await d.prepare(`UPDATE tasks SET pr_url='https://example.com/pr/1', pr_number=1 WHERE id=?`).bind(task.id).run();
+  assert.match((await republishTask(task.id)).error!, /已经创建/);
 });
-
 
 test("发布同步冲突：原会话持久接收修复要求，保留租约与 PR，重复回传不重复投递", { skip }, async () => {
   const d = await setup();

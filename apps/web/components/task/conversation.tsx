@@ -2,6 +2,8 @@
 import clsx from "clsx";
 import { ArrowDown, Brain, Check, ChevronRight, CircleAlert, Clock3, LoaderCircle, MessageCircle, Send, Terminal, Wrench } from "lucide-react";
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { HumanQuestionCard } from "./human-question.tsx";
+import type { HumanQuestion } from "@/lib/human-questions.ts";
 import Markdown from "react-markdown";
 import remarkGfm from "remark-gfm";
 import { DeliveryRetry } from "@/components/task/delivery-retry.tsx";
@@ -177,7 +179,7 @@ function Items({ items, agent, onAnswer, busy, answering, live }: { items: Item[
   return <>{out}</>;
 }
 
-export function Conversation({ task, canOperate, events, pending, deliveryRetry, activity, reload, hasMore, loadingOlder, loadOlder }: { task: TaskItem; canOperate: boolean; events: Ev[]; pending: Pending[]; deliveryRetry?: RetryAction | null; activity: TaskProgress["activity"]; reload: () => void; hasMore: boolean; loadingOlder: boolean; loadOlder: () => void }) {
+export function Conversation({ task, canOperate, events, questions = [], pending, deliveryRetry, activity, reload, hasMore, loadingOlder, loadOlder }: { task: TaskItem; canOperate: boolean; events: Ev[]; questions?: HumanQuestion[]; pending: Pending[]; deliveryRetry?: RetryAction | null; activity: TaskProgress["activity"]; reload: () => void; hasMore: boolean; loadingOlder: boolean; loadOlder: () => void }) {
   const taskId = task.id;
   const newRound = startsNewRound(task.stage, !!task.merge_sha);
   const sendingAfterPublish = task.stage === "publishing";
@@ -295,7 +297,7 @@ export function Conversation({ task, canOperate, events, pending, deliveryRetry,
   }
 
   const pendingMessages = pending.filter((item) => item.kind !== "rewind");
-  const empty = !items.length && !pendingMessages.length && !hasMore;
+  const empty = !items.length && !pendingMessages.length && !questions.length && !hasMore;
   const hint = sendingAfterPublish
     ? "本次发布结束后处理"
     : newRound ? "在原会话中继续开发，新改动会另开 PR" : null;
@@ -332,6 +334,7 @@ export function Conversation({ task, canOperate, events, pending, deliveryRetry,
               </div>
             )}
             {items.length > 0 && <Items items={items} agent={task.agent} onAnswer={answer} busy={!canOperate || busy || !activity?.waiting || pending.some((p) => p.kind === "decision")} answering={answering} live={!!activity?.agentRunning} />}
+            {canOperate && questions.slice().reverse().map((question) => <HumanQuestionCard key={question.id} question={question} reload={reload} />)}
             {pendingMessages.map((item) => (
               <div key={item.id} className="grid max-w-[90%] min-w-0 justify-self-end gap-1">
                 <p className="whitespace-pre-wrap rounded-xl rounded-br-sm break-words bg-sunken/65 px-3.5 py-2.5 text-sm [overflow-wrap:anywhere]">{item.kind === "decision" ? "已提交选择" : item.body}</p>

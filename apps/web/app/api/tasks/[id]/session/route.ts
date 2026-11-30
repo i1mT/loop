@@ -1,4 +1,5 @@
 import { taskEventView } from "@/lib/session-fold.ts";
+import { taskHumanQuestions } from "@/lib/human-questions.ts";
 import { canOperateTask, requestUserId } from "@/lib/machine-access/request.ts";
 import { fail, json, requireRole } from "@/lib/http.ts";
 import { taskDaemonUpdate } from "@/lib/daemon-compatibility.ts";
@@ -50,7 +51,7 @@ export async function GET(req: Request, { params }: { params: Promise<{ id: stri
     error: task.error,
   };
   const pending = await pendingConversation(id, session?.id ?? null);
-  if (!session) return json({ ok: true, task: taskView(task), project, delivery, daemonUpdate: canOperate ? daemonUpdate : null, canOperate, stage: task.stage, leaseActive, session: null, events: [], pending, review, notifications, hasMore: false });
+  if (!session) return json({ ok: true, task: taskView(task), project, delivery, planPhase: plan?.phase ?? null, daemonUpdate: canOperate ? daemonUpdate : null, canOperate, stage: task.stage, leaseActive, session: null, events: [], pending, review, notifications, hasMore: false });
   // 增量轮询：只取游标之后的少量事件。
   // 首次进入或向上翻页：从最新（或 before 之前）倒序取一页，再按 seq 升序返回。
   let events: { seq: number; kind: string; payload: unknown; at: number }[];
@@ -81,5 +82,6 @@ export async function GET(req: Request, { params }: { params: Promise<{ id: stri
         .first());
     }
   }
-  return json({ ok: true, task: taskView(task), project, delivery, daemonUpdate: canOperate ? daemonUpdate : null, canOperate, stage: task.stage, leaseActive, session, events: events.map(taskEventView), pending, review, notifications, hasMore });
+  const questions = await taskHumanQuestions(db, id, task.round);
+  return json({ ok: true, task: taskView(task), project, delivery, planPhase: plan?.phase ?? null, daemonUpdate: canOperate ? daemonUpdate : null, canOperate, stage: task.stage, leaseActive, session, events: events.map(taskEventView), pending, questions, review, notifications, hasMore });
 }

@@ -7,6 +7,8 @@ export interface OutgoingMessage {
   chatId: string;
   text: string;
   card?: unknown;
+  questionId?: string;
+  openId?: boolean;
   taskId?: string;
   round?: number;
   replyInThread?: boolean;
@@ -30,13 +32,13 @@ export async function sendNotification(db: Db, client: FeishuClient, job: Job, p
     ? client.replyCard(root, payload.card, uuid, inThread)
     : client.reply(root, payload.text, uuid, inThread);
   const send = async (uuid: string, content = payload) => content.card
-    ? client.sendCard(content.chatId, content.card, uuid)
+    ? client.sendCard(content.chatId, content.card, uuid, content.openId)
     : client.sendText(content.chatId, content.text, uuid);
   if (payload.messageId) {
     await receipt(db, job, await reply(payload.messageId, job.id, payload.replyInThread ?? !!payload.taskId));
     return;
   }
-  if (!payload.taskId) {
+  if (!payload.taskId || payload.openId) {
     await receipt(db, job, await send(job.id));
     return;
   }

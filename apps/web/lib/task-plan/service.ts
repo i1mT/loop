@@ -142,13 +142,14 @@ export async function approveTechnicalPlan(
   taskId: string,
   revision?: number,
   note = "",
+  expectedRound?: number,
 ): Promise<boolean> {
   const at = Date.now();
   const result = await stageChange(db, db.prepare(
       `WITH candidate AS (
     SELECT t.id,t.round FROM tasks t JOIN task_plan_rounds r ON r.task_id=t.id AND r.round=t.round
     WHERE t.id=? AND t.stage='plan_reviewing' AND r.phase='awaiting_review' AND (r.binding_id IS NULL OR r.document_url IS NOT NULL)
-    ${revision === undefined ? "" : "AND r.revision=?"} FOR UPDATE OF t,r
+    ${revision === undefined ? "" : "AND r.revision=?"} AND (?::integer IS NULL OR t.round=?) FOR UPDATE OF t,r
   ), approved AS (
     UPDATE task_plan_rounds r SET phase='implementing',approved_revision=revision,
       continuation_id=r.task_id || ':' || r.round || ':' || r.revision,updated_at=?
@@ -156,7 +157,7 @@ export async function approveTechnicalPlan(
   ) UPDATE tasks t SET plan_approved=1,stage='plan_approved',updated_at=? FROM approved a
     WHERE t.id=a.task_id AND t.round=a.round AND t.stage='plan_reviewing'`,
     )
-    .bind(taskId, ...(revision === undefined ? [] : [revision]), at, at)
+    .bind(taskId, ...(revision === undefined ? [] : [revision]), expectedRound ?? null, expectedRound ?? null, at, at)
     ,taskId,note);
   return result.rowCount === 1;
 }

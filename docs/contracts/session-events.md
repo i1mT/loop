@@ -19,7 +19,8 @@
 | `usage` | `used`、`size?`、`costUsd?` | ACP `usage_update` |
 | `permission_request` | `requestId`、`title`、`options[]`（kind 为 allow_once/allow_always/reject_once/reject_always） | ACP `session/request_permission` |
 | `permission_resolved` | `requestId`、`optionId`、`decidedBy`（policy/human） | 守护进程 |
-| `needs_you` | `reason`、`question`、`suggestion?`、`options[1..6]` | 守护进程规则或智能体 |
+| `needs_you` | `reason`、`question`、`suggestion?`、`options[1..6]`、`business?`（`id`、`round`、`evidence`） | 守护进程规则或 `ask_human` |
+| `question_followup` | `inboxId`、`round`、`text` | 原智能体完成一轮追问调查 |
 | `stop` | `stopReason`: end_turn/max_tokens/max_turn_requests/refusal/cancelled/unknown | ACP `session/prompt` 响应 |
 | `error` | `message`、`fatal` | 适配器 |
 | `check` | `name`: test/preview/publish，`ok`，`output` | 守护进程（只展示，**不驱动阶段**） |
@@ -31,3 +32,5 @@
 - 重放事件（`session/load` 时）要标记并且不触发通知（P-19）；契约暂不增加字段，由守护进程在写入时过滤。
 - 费用可选；统计不假设存在（P-20）。
 - 非法事件由 `parseSessionEvent` 拒绝并给出路径级错误，守护进程记录后丢弃。
+
+- `ask_human` 成功后结束当前轮，待答复时保留原任务、轮次、会话和工作树。答复从持久收件箱交给原会话。追问可唤起单独一轮，原题保持待答。

@@ -125,7 +125,7 @@ export class FakeForge implements Forge {
 
   async prInfo(opts: { number: number }): Promise<PrInfo> {
     const pr = this.prs.find((p) => p.number === opts.number)!;
-    return { state: pr.state, mergeSha: pr.mergeSha, head: pr.mergedHead ?? this.remoteHead(pr.head) ?? undefined };
+    return { state: pr.state, mergeSha: pr.mergeSha, head: pr.mergedHead ?? this.remoteHead(pr.head) ?? undefined, base: pr.base };
   }
 
   async lastPrNumber(opts: { branch: string }): Promise<number | null> {

@@ -3,6 +3,9 @@ import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { mkdirSync, readFileSync, writeFileSync, readdirSync, rmSync, cpSync, chmodSync, realpathSync, existsSync } from 'node:fs';
 import { resolve, join } from 'node:path';
+import { checkDaemonVersion } from './version-check.mjs';
+
+checkDaemonVersion(process.env.LOOP_DAEMON_VERSION_BASE);
 const root = resolve(import.meta.dirname, '../..');
 const out = resolve(process.argv[2] ?? '/tmp/loop-machine-scratchpad/releases');
 const targets = (process.argv[3] ?? `${process.platform}-${process.arch}`).split(',');

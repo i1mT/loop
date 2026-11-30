@@ -1,5 +1,6 @@
 import { fail, json, readJson, requireRole } from "@/lib/http.ts";
 import { RECOMMENDED_DAEMON_VERSION } from "@/lib/daemon-compatibility.ts";
+import { claimProjectInquiry } from "@/lib/feishu/manager/inquiries.ts";
 import { claim } from "@/lib/daemon-api.ts";
 import { getDb } from "@/lib/db.ts";
 import { pendingProbes } from "@/lib/machines.ts";
@@ -15,7 +16,8 @@ export async function POST(req: Request) {
     version?: string;
     holding?: string[];
     delivering?: string[];
-    capabilities?: { technicalPlan?: boolean; delivery?: boolean; previewRepair?: boolean; seed?: boolean; deliveryRetry?: boolean };
+    capabilities?: { technicalPlan?: boolean; delivery?: boolean; previewRepair?: boolean; seed?: boolean; deliveryRetry?: boolean; projectInquiry?: boolean; deliveryObservation?: boolean };
+    acceptInquiry?: boolean;
   }>(req);
   if (!body?.daemonId) return fail(400, "需要 daemonId");
   const r = await claim(
@@ -30,15 +32,21 @@ export async function POST(req: Request) {
     body.capabilities?.previewRepair === true,
     body.capabilities?.seed === true,
     body.capabilities?.deliveryRetry === true,
+    body.capabilities?.projectInquiry === true,
+    body.capabilities?.deliveryObservation === true,
   );
+  const db = await getDb();
+  const inquiry = !r && body.acceptInquiry === true && body.capabilities?.projectInquiry === true
+    ? await claimProjectInquiry(db, body.daemonId) : null;
   // 随领取响应带回：用户在页面点了“刷新模型列表”的智能体
   return json({
     ok: true,
     claim: r,
+    ...(inquiry ? { inquiry } : {}),
     publicUrl: configuredPublicOrigin(),
     recommendedVersion: RECOMMENDED_DAEMON_VERSION,
-    probe: await pendingProbes(await getDb(), body.daemonId),
-    setup: await pendingSetupChecks(await getDb(), body.daemonId),
+    probe: await pendingProbes(db, body.daemonId),
+    setup: await pendingSetupChecks(db, body.daemonId),
     integrationSweep: runsExternalIntegrationSweep,
   });
 }

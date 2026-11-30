@@ -73,7 +73,7 @@ export async function runPublishInSession(
   if (before.state !== "idle") throw new PublishUnavailableError(before.state);
   if (wasLive && options.mcpServers?.length) await d.attachSessionTools(sid, options.mcpServers);
   const mark = d.store.lastSeq(sid);
-  d.reply(sid, prompt, options.reportDir);
+  d.reply(sid, prompt, { reportDir: options.reportDir, allowQuestions: false });
   const state = await d.waitFor(sid, settled, timeoutMs, { whileOutputContinues: true })
     .then((end) => end.state)
     .catch((error: unknown) => {

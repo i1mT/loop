@@ -7,7 +7,7 @@ import { createProject, createTask, getTask, updateProject } from "./tasks.ts";
 import { hello } from "./machines.ts";
 import { taskDaemonUpdate } from "./daemon-compatibility.ts";
 import { ackInbox, claim, markTaskNeedsYou, reportHead } from "./daemon-api.ts";
-import { deliveryAction, deliveryCandidates, getDelivery, getDeliveryRetry, previousProductionRecovery, reportDelivery, resumePreviewDelivery, resumeProductionDelivery } from "./delivery.ts";
+import { deliveryAction, deliveryCandidates, getDelivery, getDeliveryRetry, previousProductionRecovery, reportDelivery, reservePipelineRetry, resumePreviewDelivery, resumeProductionDelivery } from "./delivery.ts";
 import { acceptTechnicalPlan, approveTechnicalPlan, getTechnicalPlan } from "./task-plan/service.ts";
 import { processTaskPlans } from "./task-plan/process.ts";
 
@@ -176,4 +176,52 @@ for (const recovery of ["人工", "智能体"]) test(`交付流程：本地技�
   assert.equal(await reportDelivery(finalTest.leaseId, { ...fromProduction, round: 2, stage: "production_test", next: "published", state: { productionResult: "发布通过" } }), true);
   assert.equal((await getTask(task.id))?.stage, "published");
   await db.close();
+});
+
+
+test("共享流水线同一失败只允许一次重跑，阻塞任务可在新版 daemon 上继续观察", { skip: !url }, async () => {
+  const db = new Db(url!);
+  await migrate(db);
+  useDb(db);
+  try {
+    const machineId = crypto.randomUUID();
+    await hello(db, { machineId, name: "测试机器", os: "linux", agents: [{ kind: "grok", installed: true, acp: true, version: null, note: null }] });
+    const project = await createProject({ name: "共享部署", githubRepo: "example/shared", machineId, agent: "grok" });
+    const env = { url: "https://example.com", username: "tester", password: "example", workflow: "deploy.yml" };
+    await updateProject(project.id, { deliverySettings: { preview: env, production: env } });
+    const tasks = await Promise.all(["第一项", "第二项"].map(title => createTask({ projectId: project.id, title })));
+    const sha = "a".repeat(40);
+    const run = { id: "123", status: "failed", url: "https://example.com/run/123" };
+    for (const task of tasks) {
+      await db.prepare("UPDATE tasks SET stage='production_deploy',error='旧部署失败' WHERE id=?").bind(task.id).run();
+      await db.prepare("UPDATE task_delivery SET state=?::jsonb WHERE task_id=? AND round=1")
+        .bind(JSON.stringify({ productionSha: sha, productionRun: run }), task.id).run();
+    }
+    assert.equal(await claim(machineId, [], true, true, [], "0.4.3-abcdef1", false, false, false, true), null);
+    await db.prepare("UPDATE machines SET os='darwin' WHERE id=?").bind(machineId).run();
+    const update = await taskDaemonUpdate(db, tasks[0].id, async (os, version) => {
+      assert.equal(os, "darwin");
+      assert.equal(version, "0.4.3-abcdef1");
+      return "0.4.3-abcdef2";
+    });
+    assert.equal(update?.updateVersion, "0.4.3-abcdef2");
+    assert.deepEqual(update?.missing, []);
+    const observe = (holding: string[] = []) => claim(machineId, holding, true, true, holding, undefined, false, false, false, false, true);
+    const first = (await observe())!;
+    const second = (await observe([String(first.task.id)]))!;
+    assert.deepEqual((first.task.delivery as { blockedError?: string }).blockedError, "旧部署失败");
+    const retry = { daemonId: machineId, round: 1, branch: "main" as const, sha, runId: run.id, attempt: "456" };
+    assert.equal(await reservePipelineRetry(first.leaseId, { ...retry, round: 2 }), "blocked");
+    assert.deepEqual((await Promise.all([first, second].map(lease => reservePipelineRetry(lease.leaseId, retry)))).sort(), ["reserved", "waiting"]);
+    const expireReservation = () => db.prepare("UPDATE delivery_pipeline_retries SET reserved_at=0 WHERE project_id=?").bind(project.id).run();
+    await expireReservation();
+    assert.equal(await reservePipelineRetry(second.leaseId, retry), "blocked", "同一次失败即使过了观察期也不会重跑第二次");
+    assert.equal(await reservePipelineRetry(second.leaseId, { ...retry, attempt: "457" }), "reserved");
+    await expireReservation();
+    assert.equal(await reservePipelineRetry(first.leaseId, { ...retry, attempt: "458" }), "blocked", "重跑次数按提交共享");
+    for (const lease of [first, second]) assert.equal(await reportDelivery(lease.leaseId, {
+      daemonId: machineId, round: 1, stage: "production_deploy", next: "production_deploy", state: {}, error: "旧部署失败",
+    }), true);
+    assert.equal(await observe(), null, "阻塞阶段以较低频率观察");
+  } finally { await db.close(); }
 });

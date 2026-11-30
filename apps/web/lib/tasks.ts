@@ -55,6 +55,7 @@ export interface TaskRow {
   /** 用户已经推送的分支与提交；执行从这次提交继续 */
   seed_branch?: string | null;
   seed_sha?: string | null;
+  paused_at?: number | null;
   created_at: number;
   updated_at: number;
 }
@@ -321,6 +322,8 @@ export interface NewTaskInput {
   actorId?: string | null;
   /** 用户已经推送的提交。任务工作树从这里开始，不从主分支重做。 */
   seed?: { branch: string; headSha: string } | null;
+  /** 由经理按目标拆分工作时，等待指定轮次的前置任务发布。 */
+  dependencies?: { taskId: string; round: number }[];
 }
 
 /** 项目能否接收新任务（手动、SDK、API、合并都走这里）。返回已确认可用的项目 */
@@ -416,7 +419,11 @@ export async function createTask(
     db.prepare(`INSERT INTO task_delivery(task_id,round,repo)
       SELECT t.id,t.round,p.github_repo FROM tasks t JOIN projects p ON p.id=t.project_id
       WHERE t.id=? AND p.delivery_settings IS NOT NULL`).bind(row.id),
-    taskPlanInitialization(db,row.id,row.project_id,1),...(options.statements??[]),
+    taskPlanInitialization(db,row.id,row.project_id,1),
+    ...(input.dependencies ?? []).map(dependency => db.prepare(`INSERT INTO task_dependencies(task_id,predecessor_id,predecessor_round)
+      SELECT ?,t.id,? FROM tasks t JOIN projects p ON p.id=t.project_id WHERE t.id=? AND p.space_id=?
+      ON CONFLICT DO NOTHING`).bind(row.id, dependency.round, dependency.taskId, project.space_id)),
+    ...(options.statements??[]),
   ]);}catch(error){
     if((error as {code?:string}).code==='22012')throw new Error("没有机器使用权限，或绑定机器没有安装所选智能体");
     throw error;
@@ -585,8 +592,8 @@ export async function restartTask(
       planReview: !!old.plan_review,
       batchEligible: !!old.batch_eligible,
       priority: old.priority,
-      agent: old.agent,
-      source: (old.source as "sdk" | "api" | "batch" | null) ?? undefined,
+      previewSlot: old.preview_slot,
+      source: (old.source as NewTaskInput["source"]) ?? undefined,
       sourceRef: old.source_ref
         ? {
             ...(JSON.parse(old.source_ref) as Record<string, unknown>),

@@ -4,7 +4,7 @@ import { Db } from "../pg.ts";
 import { migrate } from "../migrations.ts";
 import { useDb } from "../db.ts";
 import { hello, deleteMachine } from "../machines.ts";
-import { createProject, createTask, getProject, updateProject, listProjects } from "../tasks.ts";
+import { createProject, createTask, getProject, updateProject, listProjects, restartTask, getTask } from "../tasks.ts";
 import { claim } from "../daemon-api.ts";
 import { setMachineSharing } from "../machine-access/policy.ts";
 import { machineRequestAllowed } from "../machine-access/request.ts";
@@ -205,4 +205,29 @@ test("同空间成员可查看各自机器上的任务，并按当前账号筛�
     await db.close();
     await other.db.close();
   }
+});
+
+test("取消后重新开始按当前项目配置选择智能体、模型和机器", { skip }, async () => {
+  const { db, machines, project, user } = await setup(2);
+  try {
+    await hello(db, { machineId: machines[0], agents: [{ ...agent, kind: "pi" }] });
+    await hello(db, { machineId: machines[1], agents: [{ ...agent, kind: "claude" }] });
+    await db.prepare("UPDATE machine_agents SET default_model='fixture-claude',default_effort='high' WHERE machine_id=? AND kind='claude'")
+      .bind(machines[1]).run();
+    await updateProject(project.id, { bindings: [{ machineId: machines[0], localPath: "/fixture/pi", agent: "pi" }] }, user);
+    const old = await createTask({ projectId: project.id, title: "继续需求", body: "原始要求", actorId: user });
+    await db.prepare("UPDATE tasks SET stage='cancelled',pr_number=123 WHERE id=?").bind(old.id).run();
+    await updateProject(project.id, { bindings: [{ machineId: machines[1], localPath: "/fixture/claude", agent: "claude" }] }, user);
+    const result = await restartTask(old.id, user);
+    assert.equal(result.ok, true, result.error ?? "未创建重跑任务");
+    const next = result.task!;
+    assert.notEqual(next.id, old.id);
+    assert.deepEqual([next.title, next.body, next.agent, next.model, next.effort, next.machine_id, next.execution_path],
+      [old.title, old.body, "claude", "fixture-claude", "high", machines[1], "/fixture/claude"]);
+    assert.deepEqual([next.stage, next.round, next.pr_number], ["queued", 1, null]);
+    assert.equal((await getTask(old.id))?.agent, "pi");
+    assert.equal((await getTask(old.id))?.pr_number, 123);
+    const leased = await claim(machines[1]);
+    assert.deepEqual([leased?.task.id, leased?.task.agent, leased?.task.sessionId], [next.id, "claude", null]);
+  } finally { await db.close(); }
 });

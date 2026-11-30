@@ -75,7 +75,7 @@ export async function reportDelivery(leaseId: string, report: DeliveryReport): P
       AND d.state->>'productionMerge' IS NULL
   ) SELECT id FROM moved`).bind(
     leaseId, report.daemonId, at, report.round, report.stage, repairProduction, resetTaskPr && !repairProduction,
-    JSON.stringify(state), report.delay ? at + 12_000 : 0,
+    JSON.stringify(state), report.error ? at + 120_000 : report.delay ? at + 12_000 : 0,
     report.next, report.error?.slice(0, 3000) || null, at, repairProduction,
     repairProduction, state.productionMerge ?? null, repairProduction, state.productionMerge ?? null, at, resetTaskPr,
     report.next === "running", resetTaskPr, resetTaskPr,
@@ -102,6 +102,47 @@ export async function deliveryCandidates(leaseId: string, daemonId: string) {
     AND t.stage IN ('running','needs_you','failed','cancelled','preview_deploy','preview_test','production_review','production_deploy')
     ORDER BY t.id`)
     .bind(leaseId, daemonId, now()).all<ReleaseTask & { sha: string }>()).results;
+}
+
+interface PipelineRetry {
+  daemonId: string;
+  round: number;
+  branch: "dev" | "main";
+  sha: string;
+  runId: string;
+  attempt: string;
+}
+
+export async function reservePipelineRetry(leaseId: string, request: PipelineRetry): Promise<"reserved" | "waiting" | "blocked"> {
+  const { branch, sha, runId, attempt } = request;
+  if ((branch !== "dev" && branch !== "main") || !/^[a-f0-9]{40,64}$/.test(sha)
+    || !/^\d{1,32}$/.test(runId) || typeof attempt !== "string" || !attempt || attempt.length > 512) return "blocked";
+  const db = await getDb();
+  const lease = await db.prepare("SELECT task_id FROM leases WHERE id=? AND daemon_id=?").bind(leaseId, request.daemonId).first<{task_id: string}>();
+  if (!lease) return "blocked";
+  const at = now();
+  const prefix = branch === "dev" ? "preview" : "production";
+  const results = await db.batchReturning([projectLock(db, lease.task_id), db.prepare(`WITH target AS (
+    SELECT t.project_id,d.repo FROM leases l JOIN tasks t ON t.id=l.task_id
+    JOIN task_delivery d ON d.task_id=t.id AND d.round=t.round
+    WHERE l.id=? AND l.daemon_id=? AND l.released=0 AND l.expires_at>? AND t.round=? AND t.stage=? AND t.paused_at IS NULL
+    AND d.state->>(?::text)=? AND d.state->(?::text)->>'id'=? AND d.state->(?::text)->>'status' IN ('failed','cancelled')
+    FOR UPDATE OF l,t,d
+  ), previous AS (
+    SELECT r.run_id,r.attempt,r.reserved_at FROM delivery_pipeline_retries r JOIN target t USING(project_id,repo)
+    WHERE r.branch=? AND r.sha=?
+  ), inserted AS (
+    INSERT INTO delivery_pipeline_retries(project_id,repo,branch,sha,run_id,attempt,reserved_at)
+    SELECT project_id,repo,?,?,?,?,? FROM target
+    WHERE (SELECT count(*) FROM previous)<2 AND NOT EXISTS(SELECT 1 FROM previous WHERE reserved_at>?)
+    ON CONFLICT DO NOTHING RETURNING 1
+  ) SELECT CASE WHEN EXISTS(SELECT 1 FROM inserted) THEN 'reserved'
+    WHEN EXISTS(SELECT 1 FROM previous WHERE reserved_at>?) THEN 'waiting' ELSE 'blocked' END AS status`).bind(
+    leaseId, request.daemonId, at, request.round, `${prefix}_deploy`, `${prefix}Sha`, sha, `${prefix}Run`, runId, `${prefix}Run`,
+    branch, sha, branch, sha, runId, attempt, at, at - 60_000, at - 60_000,
+  )]);
+  const status = results[1].rows[0]?.status;
+  return status === "reserved" || status === "waiting" ? status : "blocked";
 }
 
 export async function previousProductionRecovery(db: Db, taskId: string, round: number) {
@@ -211,15 +252,15 @@ export async function resumeProductionDelivery(taskId: string, round: number, so
   return result[3].rowCount === 1;
 }
 
-export async function deliveryAction(taskId: string, action: "merge" | "retry", head?: string, number?: number, tasks?: ReleaseTask[], round?: number) {
+export async function deliveryAction(taskId: string, action: "merge" | "retry", head?: string, number?: number, tasks?: ReleaseTask[], expectedRound?: number) {
   const db = await getDb();
   if (action === "merge") {
     if (!head || !/^[a-f0-9]{40,64}$/.test(head) || !Number.isSafeInteger(number) || number! < 1) return false;
     const statement = db.prepare(`WITH target AS (
       SELECT t.id,t.round FROM tasks t JOIN task_delivery d ON d.task_id=t.id AND d.round=t.round
       WHERE t.id=? AND t.stage='production_review' AND d.state->'release'->>'head'=? AND d.state->'release'->>'number'=?
-      AND d.state->>'productionMerge' IS NULL
-      AND (NOT jsonb_path_exists(d.state,'$.release.tasks[*].verification') OR d.state->'release'->'tasks'=?::jsonb) AND NOT EXISTS (
+      AND d.state->>'productionMerge' IS NULL AND (?::integer IS NULL OR t.round=?)
+      AND ((?::integer IS NULL AND NOT jsonb_path_exists(d.state,'$.release.tasks[*].verification')) OR d.state->'release'->'tasks'=?::jsonb) AND NOT EXISTS (
         SELECT 1 FROM tasks other JOIN task_delivery active ON active.task_id=other.id AND active.round=other.round
         WHERE other.project_id=t.project_id AND other.stage='production_deploy' AND active.repo=d.repo
         AND active.state->'release'->>'number'=d.state->'release'->>'number'
@@ -229,7 +270,7 @@ export async function deliveryAction(taskId: string, action: "merge" | "retry", 
       UPDATE task_delivery d SET state=d.state || jsonb_build_object('productionApproval',?::text),next_at=0
       FROM target x WHERE d.task_id=x.id AND d.round=x.round
     ) UPDATE tasks SET stage='production_deploy',error=NULL,updated_at=? WHERE id IN (SELECT id FROM target)`)
-      .bind(taskId, head, String(number), JSON.stringify(tasks ?? null), head, now());
+      .bind(taskId, head, String(number), expectedRound ?? null, expectedRound ?? null, expectedRound ?? null, JSON.stringify(tasks ?? null), head, now());
     const results = await db.batchReturning([projectLock(db, taskId), statement]);
     return results[1].rowCount === 1;
   }
@@ -244,6 +285,6 @@ export async function deliveryAction(taskId: string, action: "merge" | "retry", 
       OR (ready.stage='production_deploy' AND d.state->>'productionMerge' IS NOT NULL)
       THEN d.state || jsonb_build_object('retryDeployment',?::text) ELSE d.state END
     FROM ready WHERE d.task_id=ready.id AND d.round=ready.round`)
-    .bind(now(), taskId, round ?? null, round ?? null, newId()).run();
+    .bind(now(), taskId, expectedRound ?? null, expectedRound ?? null, newId()).run();
   return result.meta.changes === 1;
 }

@@ -42,6 +42,9 @@ export interface SessionMeta {
   analysisOnly?: boolean;
   taskProgressDir?: string;
   handoffReminderSent?: boolean;
+  humanQuestions?: boolean;
+  humanQuestion?: { id: string; round: number };
+  questionReply?: { inboxId: number; round: number; completed: boolean };
   planResultHash?: string;
   planResultPending?: {
     round: number;

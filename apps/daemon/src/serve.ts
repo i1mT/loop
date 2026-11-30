@@ -16,6 +16,7 @@ import {
   continuationPrompt,
   type TechnicalPlanState,
 } from "./technical-plan/contract.ts";
+import { investigateProject, type ProjectInquiry } from "./project-inquiry.ts";
 import { LoopDaemon } from "./daemon.ts";
 import type { AgentSpec } from "./acp/agent-conn.ts";
 import {
@@ -98,6 +99,7 @@ interface ActiveSession {
   forwarded: number; // 已确认回传到的 seq
   inboxAccepted: Set<number>; // 确认请求失败时只重试确认，不重复执行消息
   lost: boolean; // 租约被网关收回：停止写入
+  stopping?: Promise<void>;
   reportedHead: string | null; // 已经回传过的提交
   /** 这个任务用的代码托管实现：GitHub 用 gh，自建 GitLab 走 REST API */
   forge: Forge;
@@ -195,7 +197,7 @@ type Claim = {
     reattach: boolean;
     job: "work" | "publish" | "delivery";
     headSha?: string;
-    delivery?: { stage: string; state: DeliveryState; settings: DeliverySettings | null };
+    delivery?: { stage: string; state: DeliveryState; settings: DeliverySettings | null; blockedError?: string | null };
     approvedSha: string | null;
     /** PR 合并提交：恢复后 PR 信息可能被清掉，有这个就能直接重试发布 */
     mergeSha: string | null;
@@ -258,7 +260,7 @@ export async function serve(opts: ServeOptions): Promise<(() => Promise<void>) |
       // 交付可能已接过同一会话，旧工作租约的响应不能取消新一轮测试。
       if (active.get(sid) !== a) continue;
       if (h?.status === 409) markLost(d, sid, a, log);
-      // 人驳回或取消了任务：关闭 PR、清理 worktree、释放租约（发布中的任务由发布流程自己收尾）
+      // 人驳回或取消了任务：关闭 PR、释放租约；驳回保留工作树（发布中的任务由发布流程自己收尾）
       else if (
         h &&
         (h.data.stage === "rejected" || h.data.stage === "cancelled") &&
@@ -278,17 +280,19 @@ export async function serve(opts: ServeOptions): Promise<(() => Promise<void>) |
         // 任务已结束（会话自己失败等）：停止管理并释放租约；保留 PR 与工作树供人查看
         retiring.add(sid);
         a.lost = true;
-        void ctx.d.cancel(sid, { local: true }).catch(() => undefined);
+        a.stopping = ctx.d.cancel(sid, { local: true }).catch(() => undefined);
         void gw
           .call("POST", `/api/daemon/leases/${a.leaseId}/release`, {
             daemonId: opts.daemonId,
           })
           .catch(() => undefined);
-        active.delete(sid);
+        void a.stopping.finally(() => {
+          active.delete(sid);
+          retiring.delete(sid);
+        });
         log(
           `任务 ${a.taskId} 已${h.data.stage === "failed" ? "失败" : "发布"}，停止管理会话 ${sid} 并释放租约`,
         );
-        retiring.delete(sid);
       }
     }
     for (const p of publishing.values()) {
@@ -307,6 +311,7 @@ export async function serve(opts: ServeOptions): Promise<(() => Promise<void>) |
   };
   const beatTimer = setInterval(() => void beat(), 15_000);
   opts.signal?.addEventListener("abort", () => clearInterval(beatTimer));
+  let inquiryJob: Promise<void> | undefined;
   let nextUpdateCheck = 0;
   let nextIntegrationSweep = 0;
   let checkingUpdate = false;
@@ -377,6 +382,7 @@ export async function serve(opts: ServeOptions): Promise<(() => Promise<void>) |
         const r = await gw.call<{
           ok: boolean;
           claim: null | Claim;
+          inquiry?: ProjectInquiry;
           probe?: string[];
           setup?: SetupJob[];
           publicUrl?: string | null;
@@ -385,7 +391,8 @@ export async function serve(opts: ServeOptions): Promise<(() => Promise<void>) |
         }>("POST", "/api/daemon/claim", {
           daemonId: opts.daemonId,
           version: LOOPD_VERSION,
-          capabilities: { ...DAEMON_CAPABILITIES, previewRepair: true },
+          capabilities: { ...DAEMON_CAPABILITIES, previewRepair: true, deliveryObservation: true },
+          acceptInquiry: !inquiryJob && running() < concurrency,
           delivering: [...publishing.values()].filter((p) => !p.done).map((p) => p.taskId),
           holding: [
             ...[...active.values()].filter((a) => !a.lost).map((a) => a.taskId),
@@ -419,13 +426,26 @@ export async function serve(opts: ServeOptions): Promise<(() => Promise<void>) |
         }
         if (c && (!c.task.sessionId || !retiring.has(c.task.sessionId))) {
           if (c.task.job === "publish" || c.task.job === "delivery") startPublish(ctx, c);
-          else if (running() < concurrency || c.task.reattach)
+          else if (running() + Number(!!inquiryJob) < concurrency || c.task.reattach)
             await startOrReattach(ctx, c);
           // 工作位已满且是新任务：不处理，租约会过期后由网关重新排队
+        }
+        const inquiry = r.status === 200 ? r.data.inquiry : undefined;
+        if (inquiry && !inquiryJob) {
+          inquiryJob = (async () => {
+            const result = await investigateProject(inquiry, d.spec(inquiry.agent), opts.signal);
+            if (opts.signal?.aborted) return;
+            const saved = await gw.call("POST", "/api/daemon/project-inquiries", {
+              daemonId: opts.daemonId, id: inquiry.id, leaseId: inquiry.leaseId, ...result,
+            });
+            if (saved.status !== 200 && saved.status !== 409) throw new Error("调查结果没有保存");
+          })().catch(() => log("项目代码调查中断，网关会在租约到期后重派"))
+            .finally(() => { inquiryJob = undefined; });
         }
       }
 
       // 2. 收件箱优先：先执行待处理消息，再报告空闲状态与提交，避免恢复时把旧提交重新交给审核
+      const inboxReady = new Set<string>();
       for (const [sid, a] of active) {
         if (a.lost || isPublishing(publishing, a.taskId)) continue;
         const r = await gw.call<{
@@ -438,6 +458,9 @@ export async function serve(opts: ServeOptions): Promise<(() => Promise<void>) |
             optionId: string | null;
           }[];
         }>("GET", `/api/daemon/sessions/${sid}/inbox?after=0&mode=work`);
+        // 新会话要先回传事件才能在网关注册。即使暂时取不到收件箱，也要继续回传。
+        if (r.status !== 200) continue;
+        inboxReady.add(sid);
         for (const item of r.data.items ?? []) {
           if (a.inboxAccepted.has(item.id)) {
             if ((await gw.call("POST", `/api/daemon/inbox/${item.id}/ack`)).status === 200) a.inboxAccepted.delete(item.id);
@@ -450,7 +473,7 @@ export async function serve(opts: ServeOptions): Promise<(() => Promise<void>) |
             a.retryAt = 0;
             log(`收到重新推送并创建 PR 的请求（会话 ${sid}）`);
           } else {
-            if (a.technicalPlan && item.kind === "message") {
+            if (a.technicalPlan && item.kind === "message" && !item.requestId) {
               const response = await planState(ctx, a);
               if (response && response.phase !== "implementing") {
                 // 新一轮的原始需求仍保留在收件箱，分析轮次使用相同会话。
@@ -469,7 +492,10 @@ export async function serve(opts: ServeOptions): Promise<(() => Promise<void>) |
                 });
                 d.reply(sid, `${item.body ?? ""}${TECHNICAL_PLAN_INSTRUCTION}${progressInstruction(a.taskProgressDir)}`);
               } else if (!(await deliver(d, sid, { ...item, kind: item.kind }, log, a.taskProgressDir))) continue;
-            } else if (!(await deliver(d, sid, { ...item, kind: item.kind }, log, a.taskProgressDir))) continue;
+            } else if (!(await deliver(d, sid, { ...item, kind: item.kind }, log, a.taskProgressDir))) {
+              if (item.kind === "message" && item.requestId) break;
+              continue;
+            }
             if (item.kind === "message") {
               d.store.updateMeta(sid, { handoffReminderSent: undefined });
               a.reportedHead = null;
@@ -492,6 +518,7 @@ export async function serve(opts: ServeOptions): Promise<(() => Promise<void>) |
       for (const [sid, a] of active) {
         if (
           a.lost ||
+          !inboxReady.has(sid) ||
           isPublishing(publishing, a.taskId) ||
           Date.now() < a.retryAt
         )
@@ -652,7 +679,7 @@ export async function serve(opts: ServeOptions): Promise<(() => Promise<void>) |
       log(`循环异常（将重试）：${(e as Error).message}`);
     }
     // 仅在没有正在执行的任务时交接。空闲且已回传提交的会话由新版接回原租约。
-    const settled = !retiring.size && !publishing.size && [...active].every(([sid, session]) =>
+    const settled = !inquiryJob && !retiring.size && !publishing.size && [...active].every(([sid, session]) =>
       session.lost || (!!session.reportedHead && d.store.getMeta(sid)?.state === "idle"));
     if (settled && !opts.signal?.aborted) {
       if (restart) break;
@@ -668,13 +695,14 @@ export async function serve(opts: ServeOptions): Promise<(() => Promise<void>) |
     const states = [...active.keys()].map(
       (sid) => d.store.getMeta(sid)?.state ?? "running",
     );
+    if (inquiryJob) states.push("running");
     await sleep(
       opts.tickMs ?? nextTickMs(states, publishing.size > 0),
       opts.signal,
     );
   }
   clearInterval(beatTimer);
-  await d.close();
+  await Promise.all([d.close(), inquiryJob]);
   return restart ?? undefined;
 }
 
@@ -739,7 +767,7 @@ async function retireTask(
     .catch(() => undefined);
   ctx.active.delete(sid);
   ctx.log(
-    `任务 ${a.taskId} 已${stage === "rejected" ? "驳回" : "取消"}：已关闭 PR、清理工作树并释放租约`,
+    `任务 ${a.taskId} 已${stage === "rejected" ? "驳回，保留工作树" : "取消，清理工作树"}，已释放租约`,
   );
 }
 
@@ -904,6 +932,7 @@ async function handleTechnicalPlan(
   const plan = await planState(ctx, a);
   if (!plan) throw new Error("任务缺少技术方案记录，已经暂停实现");
   const meta = ctx.d.store.getMeta(sid)!;
+  if (meta.humanQuestion?.round === a.round) return true;
   if (plan.phase === "analyzing") {
     if (
       meta.planRound !== a.round ||
@@ -1096,13 +1125,14 @@ async function startOrReattach(ctx: Ctx, claim: Claim): Promise<void> {
   const known = t.sessionId ? active.get(t.sessionId) : undefined;
   if (known && !known.lost && known.leaseId === claim.leaseId) return;
   if (known) {
-    await d.cancel(t.sessionId!, { local: true }).catch(() => undefined);
+    await (known.stopping ?? d.cancel(t.sessionId!, { local: true }).catch(() => undefined));
     active.delete(t.sessionId!);
   }
   // 本机已有这个任务的会话，一律接管它，绝不新开会话（否则同一任务会被做两遍）
   if (t.sessionId && d.store.getMeta(t.sessionId)) {
     const sid = t.sessionId;
     const meta = d.store.getMeta(sid)!;
+    if (!meta.humanQuestions) d.store.updateMeta(sid, { humanQuestions: true });
     // 按本机检出的 origin 选代码托管实现（自建 GitLab 用 REST API，其余仍走 gh）
     let forge: Forge;
     try {
@@ -1136,9 +1166,10 @@ async function startOrReattach(ctx: Ctx, claim: Claim): Promise<void> {
         return;
       }
     } catch (e) {
-      log(
-        `重建工作树失败（任务 ${t.id}）：${(e as Error).message.split("\n")[0]}`,
-      );
+      const reason = `重建工作树失败：${(e as Error).message.split("\n")[0]}`;
+      log(`任务 ${t.id} ${reason}`);
+      await failLease(ctx, claim.leaseId, reason);
+      return;
     }
     // 发布后继续迭代（第 N+1 轮）：上一轮的 PR 已合并。工作树对齐到最新的主分支，作为这一轮的新基线，
     // 并且不再转发旧会话里过期的事件（否则“已取消”之类的旧状态会把任务打回去）
@@ -1177,10 +1208,14 @@ async function startOrReattach(ctx: Ctx, claim: Claim): Promise<void> {
       if (d.isLive(sid)) await d.cancel(sid, { local: true });
       d.store.updateMeta(sid, { taskProgressDir: base.taskProgressDir });
     }
-    if (!d.isLive(sid))
-      await d
-        .resume(sid)
-        .catch((e) => log(`恢复会话 ${sid} 失败：${(e as Error).message}`));
+    try {
+      if (!d.isLive(sid)) await d.resume(sid);
+    } catch (e) {
+      const reason = `恢复原会话失败：${(e as Error).message.split("\n")[0]}`;
+      log(`任务 ${t.id} ${reason}`);
+      await failLease(ctx, claim.leaseId, reason);
+      return;
+    }
     active.set(sid, {
       leaseId: claim.leaseId,
       taskId: t.id,
@@ -1217,6 +1252,8 @@ async function startOrReattach(ctx: Ctx, claim: Claim): Promise<void> {
       taskId: t.id,
       analysisOnly: !!t.technicalPlan?.required,
       taskProgressDir: base.taskProgressDir,
+      humanQuestions: true,
+      round: t.round ?? 1,
       branchName: branchBase(t.id, t.title),
       repo: repoDir,
       agent: t.agent,
@@ -1318,11 +1355,18 @@ async function runDelivery(ctx: Ctx, claim: Claim, lease: PublishLease): Promise
     const wt = { path: meta.cwd, branch: meta.branch, base: meta.base };
     step = await advanceDelivery({
       stage, state: delivery.state, settings: delivery.settings, forge, githubRepo: t.githubRepo,
-      repoDir: meta.repo, wt, prNumber: t.prNumber, head: t.headSha ?? null, active: () => !lease.lost,
+      repoDir: meta.repo, wt, prNumber: t.prNumber, head: t.headSha ?? null, blockedError: delivery.blockedError, active: () => !lease.lost,
       candidates: async () => {
         const result = await ctx.gw.call<{ tasks: (ReleaseTask & { sha: string })[] }>("POST", route, { ...auth, candidates: true });
         if (result.status !== 200) throw new Error("无法读取当前待发布的任务");
         return result.data.tasks;
+      },
+      reserveRetry: async (retry) => {
+        const result = await ctx.gw.call<{ status: "reserved" | "waiting" | "blocked" }>("POST", route, {
+          daemonId: auth.daemonId, retry: { ...retry, round: auth.round },
+        });
+        if (result.status !== 200 || !result.data.status) throw new Error("无法取得共享流水线的重跑名额");
+        return result.data.status;
       },
       check: async () => {
         const command = projectCommands(wt.path).test;
@@ -1340,9 +1384,9 @@ async function runDelivery(ctx: Ctx, claim: Claim, lease: PublishLease): Promise
       await forge.deleteRemoteBranch({ repoDir: meta.repo, branch: meta.branch });
     }
   } catch (error) {
-    const message = (error as Error).message.split("\n")[0];
-    if (delivery.state.retryDeployment) {
-      step = { next: stage, state: { retryDeployment: null }, error: message };
+    const message = delivery.blockedError ?? (error as Error).message.split("\n")[0];
+    if (delivery.blockedError || delivery.state.retryDeployment) {
+      step = { next: stage, state: delivery.state.retryDeployment ? { retryDeployment: null } : {}, error: message };
     } else {
       ctx.log(`发布流程暂时失败，稍后重试：${message}`);
       step = { next: stage, state: delivery.state, delay: true };
@@ -1522,6 +1566,7 @@ async function deliver(
   d: LoopDaemon,
   sid: string,
   item: {
+    id?: number;
     kind: "message" | "decision";
     body: string | null;
     requestId: string | null;
@@ -1537,6 +1582,9 @@ async function deliver(
     } else {
       if (!d.isLive(sid)) await d.resume(sid);
       if (!d.canStartInboxTurn(sid)) return false;
+      if (item.requestId && item.id != null) return d.replyToQuestion(sid, item.id, item.requestId, item.body ?? "", item.optionId === "resolved");
+      const meta = d.store.getMeta(sid);
+      if (meta?.humanQuestion?.round === (meta?.round ?? 1)) return false;
       d.reply(sid, (item.body ?? "") + progressInstruction(taskProgressDir));
     }
     return true;
@@ -1550,12 +1598,13 @@ async function deliver(
 function markLost(
   d: LoopDaemon,
   sid: string,
-  a: Pick<ActiveSession, "taskId" | "lost">,
+  a: Pick<ActiveSession, "taskId" | "lost" | "stopping">,
   log: (m: string) => void,
 ): void {
+  if (a.lost) return;
   a.lost = true;
   log(`任务 ${a.taskId} 的租约已被网关收回，停止写入会话 ${sid}`);
-  void d.cancel(sid, { local: true });
+  a.stopping = d.cancel(sid, { local: true }).catch(() => undefined);
 }
 
 function sleep(ms: number, signal?: AbortSignal): Promise<void> {
