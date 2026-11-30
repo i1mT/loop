@@ -547,8 +547,11 @@ function describePipelineFailure(retryKey: string, reason: string, output: strin
     && /timed out waiting for the condition/i.test(logs);
   const transient = rolloutTimeout || runnerFailure || /ECONNRESET|EAI_AGAIN|ETIMEDOUT|temporary failure in name resolution|HTTP (?:429|502|503|504)|runner(?: system)? failure/i.test(logs);
   const code = /(?:tests? (?:failed|failures?)|assertionerror|typeerror:|syntaxerror:|error TS\d+|failed to compile|compilation failed|lint(?:ing)? failed|\bFAIL\s+\S+|\d+ failed\b)/i.test(logs);
+  // 没有环境、权限或临时故障的证据，只是脚本步骤失败（如 skill 校验、文档生成检查）：交给智能体按日志修复。
+  // 读不到任何日志时没有可交给智能体的信息，才停下来等人。同一失败连续出现会由 requestRepair 的次数上限拦住。
+  const scriptFailure = logs.length > 0;
   return {
     retryKey, reason: (reason || "读取不到失败步骤").slice(0, 600), logs,
-    kind: blocked ? "blocked" : code ? "code" : transient ? "transient" : /build failed/i.test(logs) ? "code" : "blocked",
+    kind: blocked ? "blocked" : code ? "code" : transient ? "transient" : scriptFailure ? "code" : "blocked",
   };
 }

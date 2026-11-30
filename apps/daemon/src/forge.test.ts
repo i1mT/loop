@@ -280,6 +280,14 @@ test("部署日志区分 rollout 等待超时、环境阻塞和代码错误", as
   }
   trace = 'error TS2304: Cannot find name.';
   assert.equal((await forge.pipelineFailure(query)).kind, 'code');
+  // 关键词之外的脚本失败也交给智能体修复，而不是停下来等人。
+  trace = 'skill 与功能／CLI 不一致，请更新指南并执行 make cli-docs：manifest.json\nmake: *** [Makefile:27: skill-check] Error 1\nERROR: Job failed: exit status 2';
+  assert.equal((await forge.pipelineFailure(query)).kind, 'code');
   trace = 'ERROR: Job failed: exit status 1';
+  assert.equal((await forge.pipelineFailure(query)).kind, 'code');
+  // 有环境类证据时仍然等人处理，读不到任何日志时也没有可修复的信息。
+  trace = 'skill-check Error 1\nError from server (Forbidden): permission denied';
+  assert.equal((await forge.pipelineFailure(query)).kind, 'blocked');
+  trace = '';
   assert.equal((await forge.pipelineFailure(query)).kind, 'blocked');
 });
