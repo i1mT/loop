@@ -6,9 +6,9 @@ export async function POST(req: Request, { params }: { params: Promise<{ id: str
   const denied = await requireRole(req, "daemon");
   if (denied) return denied;
   const { id } = await params;
-  const body = await readJson<{ daemonId?: string; leaseId?: string; events?: { seq: number; kind: string; payload: unknown; at: number }[] }>(req);
+  const body = await readJson<{ daemonId?: string; leaseId?: string; explicitWorkHandoff?: boolean; events?: { seq: number; kind: string; payload: unknown; at: number }[] }>(req);
   if (!body?.daemonId || !body.leaseId || !Array.isArray(body.events)) return fail(400, "需要 daemonId、leaseId、events");
   if (body.events.length > 500) return fail(413, "一次最多 500 条");
-  const r = await ingestEvents(id, body.leaseId, body.daemonId, body.events);
+  const r = await ingestEvents(id, body.leaseId, body.daemonId, body.events, body.explicitWorkHandoff === true);
   return r.ok ? json({ ok: true, accepted: r.accepted, rejectedStageChanges: r.rejectedStageChanges }) : fail(r.status, r.error ?? "失败");
 }

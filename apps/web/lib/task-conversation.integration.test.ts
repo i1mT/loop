@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { claim, completePublish, ingestEvents, markTaskNeedsYou, undeliveredInbox } from "./daemon-api.ts";
+import { ackInbox, claim, completePublish, ingestEvents, markTaskNeedsYou, reportHead, undeliveredInbox } from "./daemon-api.ts";
 import { useDb } from "./db.ts";
 import { hello } from "./machines.ts";
 import { migrate } from "./migrations.ts";
@@ -117,5 +117,37 @@ test("智能体可以报告当前轮的阻碍，原会话能收到下一条回�
     assert.equal((await undeliveredInbox(sid, 0, "work"))[0].body, "账号已配置，继续验证");
   } finally {
     await db.close();
+  }
+});
+
+
+test("开发交接才进入审核或自动发布，会话空闲和消息文本只记录到历史", { skip: !dbUrl }, async () => {
+  for (const releaseReview of [true, false]) {
+    const { db, machine, task, sid } = await fixture();
+    try {
+      await db.prepare("UPDATE tasks SET release_review=? WHERE id=?").bind(Number(releaseReview), task.id).run();
+      const work = (await claim(machine))!;
+      const at = Date.now();
+      const events = [
+        { seq: 0, at, kind: "message", payload: { role: "agent", text: "开发已完成，可以部署。" } },
+        { seq: 1, at, kind: "status", payload: { state: "idle" } },
+      ];
+      assert.equal((await ingestEvents(sid, work.leaseId, machine, events, true)).ok, true);
+      assert.equal((await getTask(task.id))?.stage, "running");
+      const head = "a".repeat(40);
+      const handoff = () => reportHead(sid, work.leaseId, machine, head, { prNumber: 7 }, { round: 1, summary: "工具完成交接" });
+      await sendTaskReply(task.id, "还有新的要求");
+      assert.equal((await handoff()).status, 409);
+      const inbox = await undeliveredInbox(sid, 0, "work");
+      await ackInbox(inbox[0].id);
+      assert.equal((await handoff()).ok, true);
+      assert.equal((await handoff()).ok, true);
+      assert.equal((await db.prepare("SELECT count(*) AS count FROM notifications WHERE task_id=? AND kind='development_complete'").bind(task.id).first())?.count, 1);
+      const saved = await getTask(task.id);
+      assert.equal(saved?.stage, releaseReview ? "reviewing" : "approved");
+      assert.equal(saved?.approved_sha, releaseReview ? null : head);
+    } finally {
+      await db.close();
+    }
   }
 });

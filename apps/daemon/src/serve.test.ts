@@ -102,13 +102,18 @@ test("任务 PR 使用网关返回的公开地址，daemon 仍通过原地址回
   const controller = new AbortController();
   let claimed = false;
   let reported = false;
+  let republishDelivered = false;
   const server = createServer((req, res) => {
     let data: unknown = { ok: true };
     if (req.url === "/api/daemon/claim") {
       data = { publicUrl: "https://loop.example.com", claim: claimed ? null : { leaseId: "lease", task: {
-        id: "demo", title: "演示任务", body: "说明", githubRepo: "example/demo", mainRef: "main", sessionId: sid, reattach: true, job: "work",
+        id: "demo", stage: "reviewing", title: "演示任务", body: "说明", githubRepo: "example/demo", mainRef: "main", sessionId: sid, reattach: true, job: "work",
       } } };
       claimed = true;
+    } else if (req.url?.includes("/inbox?")) {
+      data = { items: republishDelivered ? [] : [{ id: 1, kind: "republish" }] };
+    } else if (req.url?.endsWith("/ack")) {
+      republishDelivered = true;
     } else if (req.url?.endsWith("/head")) {
       reported = true;
       controller.abort();
@@ -298,7 +303,7 @@ for (const scenario of ["production", "preview-failed", "text-only", "cli"] as c
   });
 }
 
-for (const scenario of ["blocked", "resume", "dirty"] as const) {
+for (const scenario of ["blocked", "resume", "dirty", "complete", "text-only"] as const) {
   test(`工作会话通过 MCP 报告进度：${scenario}`, async () => {
     const forge = new FakeForge();
     const dataDir = tempDir("loopd-progress-");
@@ -311,7 +316,7 @@ for (const scenario of ["blocked", "resume", "dirty"] as const) {
     await daemon.close();
     let claimed = false;
     let delivered = false;
-    let headReported = false;
+    let completion: { round: number; summary: string } | undefined;
     let reported: unknown;
     const server = createServer(async (req, res) => {
       const chunks: Buffer[] = [];
@@ -333,7 +338,7 @@ for (const scenario of ["blocked", "resume", "dirty"] as const) {
         reported = JSON.parse(Buffer.concat(chunks).toString());
         controller.abort();
       } else if (req.url?.endsWith("/head")) {
-        headReported = true;
+        completion = JSON.parse(Buffer.concat(chunks).toString()).completion;
         controller.abort();
       } else if (req.url?.endsWith("/needs-you")) {
         controller.abort();
@@ -347,9 +352,14 @@ for (const scenario of ["blocked", "resume", "dirty"] as const) {
     try {
       const { port } = server.address() as { port: number };
       await serve({ gateway: `http://127.0.0.1:${port}`, token: "fixture", daemonId: "fixture", dataDir, specs, forge, tickMs: 10, signal: controller.signal, log: () => {} });
-      if (scenario === "dirty") {
+      if (scenario === "complete") {
         assert.equal(reported, undefined);
-        assert.equal(headReported, true);
+        assert.deepEqual(completion, { round: 2, summary: "独立测试任务的说明" });
+        assert.equal(forge.prs.length, 1);
+      } else if (scenario === "dirty" || scenario === "text-only") {
+        assert.equal(completion, undefined);
+        assert.equal(forge.prs.length, 0);
+        assert.equal((reported as { action?: string } | undefined)?.action, "blocked");
       } else {
         const action = scenario === "blocked" ? "blocked" : "resume_production";
         assert.deepEqual(reported, {

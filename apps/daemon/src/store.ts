@@ -41,6 +41,7 @@ export interface SessionMeta {
   planRound?: number;
   analysisOnly?: boolean;
   taskProgressDir?: string;
+  handoffReminderSent?: boolean;
   planResultHash?: string;
   planResultPending?: {
     round: number;

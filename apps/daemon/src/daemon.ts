@@ -12,6 +12,7 @@ import {
 } from "./acp/agent-conn.ts";
 import { BUILTIN_SPECS } from "./agents.ts";
 import { clearProgress, progressTools } from "./delivery-tools/progress.ts";
+import { readProgress } from "./delivery-tools/result.ts";
 import { decide } from "./policy.ts";
 import { applyModelConfig, type ConfigOption } from "./agent-options.ts";
 import { SessionStore, type SessionMeta, type SessionState } from "./store.ts";
@@ -314,7 +315,8 @@ export class LoopDaemon extends EventEmitter {
     try {
       const stop = await live.conn.prompt(meta.externalId, text);
       const reason = normalizeStop(stop, live.cancelRequested);
-      if (reason === "end_turn" && !live.turnOutput && !live.cancelRequested) {
+      if (reason === "end_turn" && !live.turnOutput && !live.cancelRequested &&
+        !(meta.taskProgressDir && readProgress(meta.taskProgressDir))) {
         // 没有任何输出就正常结束：多半是模型调用失败被适配器吞掉（如凭证无效），不能当作“做完了”
         this.store.append(id, {
           kind: "error",

@@ -25,6 +25,7 @@
 ### `POST /api/daemon/sessions/:sessionId/events`
 批量上报事件。
 - 请求：`{ leaseId, events: SessionEvent[] }`，每条带 `seq`。
+- 新版请求带 `explicitWorkHandoff: true` 时，工作会话进入 `idle` 只更新会话状态。方案审核沿用方案流程，开发交接由 `head` 推进。
 - 幂等：网关按 `(sessionId, seq)` 去重；已存在的 `seq` 视为成功跳过。
 - 乱序：网关接受任意顺序到达，按 `seq` 排序存储；缺口不阻断，界面等待或显示"同步中"。
 
@@ -42,7 +43,7 @@
 
 ### `POST /api/daemon/sessions/:sessionId/head`
 报告当前提交（审核的对象）：`{ daemonId, leaseId, head }`。只在任务为运行中、待审核、需要你时接受；发布或已批准之后忽略（头提交不能被改写）。
-待审核且任务不需要发布审核（`releaseReview=false`）时，报告后直接自动批准。
+待审核且任务不需要发布审核（`releaseReview=false`）时，报告后直接自动批准。新版守护进程收到 `development_complete` 后，额外发送 `completion: { round, summary }` 及 PR/MR。网关同时保存提交与阶段，根据项目配置进入预览部署、待审核或自动批准。
 
 ### `POST /api/daemon/leases/:leaseId/complete`
 发布任务的结果包括成功、失败、待确认、重新审核和冲突。发布过程中仍通过原会话上报事件，包含重试发布。

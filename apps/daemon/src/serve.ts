@@ -4,7 +4,7 @@
 // 网关只通过 HTTP 交互（docs/contracts/daemon-protocol.md）；令牌只从环境变量读取，不写入仓库。
 import { advanceDelivery, type DeliveryStep } from "./delivery.ts";
 import { clearProgress, progressDirectory, progressInstruction } from "./delivery-tools/progress.ts";
-import { readProgress } from "./delivery-tools/result.ts";
+import { readProgress, type ProgressReport } from "./delivery-tools/result.ts";
 import { runEnvironmentTest } from "./delivery-tools/run-test.ts";
 import { DAEMON_CAPABILITIES, compareDaemonVersions, isDeliveryStage, seedInstruction, type DeliverySettings, type DeliveryState, type ReleaseTask, type SeedRef, type Stage } from "@loop/core";
 import { execFileSync } from "node:child_process";
@@ -117,6 +117,7 @@ interface ActiveSession {
   delivery: boolean;
   round: number;
   taskProgressDir: string;
+  republishRequested?: boolean;
 }
 
 interface Ctx {
@@ -448,6 +449,7 @@ export async function serve(opts: ServeOptions): Promise<(() => Promise<void>) |
           if (item.kind === "republish") {
             // 人点了“重新推送并创建 PR”：清掉回传记录与重试等待，下一轮立刻重新推送、建 PR
             a.reportedHead = null;
+            a.republishRequested = true;
             a.retryAt = 0;
             log(`收到重新推送并创建 PR 的请求（会话 ${sid}）`);
           } else {
@@ -472,7 +474,9 @@ export async function serve(opts: ServeOptions): Promise<(() => Promise<void>) |
               } else if (!(await deliver(d, sid, { ...item, kind: item.kind }, log, a.taskProgressDir))) continue;
             } else if (!(await deliver(d, sid, { ...item, kind: item.kind }, log, a.taskProgressDir))) continue;
             if (item.kind === "message") {
+              d.store.updateMeta(sid, { handoffReminderSent: undefined });
               a.reportedHead = null;
+              a.republishRequested = false;
               a.retryAt = 0;
             }
           }
@@ -497,7 +501,8 @@ export async function serve(opts: ServeOptions): Promise<(() => Promise<void>) |
           continue;
         const m = d.store.getMeta(sid);
         if (!m) continue;
-        if (m.state === "idle" && m.stopReason === "end_turn" && await handleTaskProgress(ctx, sid, a, m.cwd)) continue;
+        const report = m.state === "idle" && m.stopReason === "end_turn" ? readProgress(a.taskProgressDir) : null;
+        if (report && report.action !== "development_complete" && await handleTaskProgress(ctx, sid, a, m.cwd, report)) continue;
         if (
           a.technicalPlan &&
           ["idle", "needs_you"].includes(m.state) &&
@@ -506,17 +511,34 @@ export async function serve(opts: ServeOptions): Promise<(() => Promise<void>) |
           continue;
         if (m.state !== "idle") continue;
         const wt: Worktree = { path: m.cwd, branch: m.branch, base: m.base };
-        await commitLeftovers(wt, `loop: ${a.title}`).catch((e) =>
-          log(`补提交失败（会话 ${sid}）：${(e as Error).message}`),
-        );
+        const summary = report?.action === "development_complete" ? report.summary : null;
+        const headBeforeHandoff = currentHead(m.cwd);
+        if (!headBeforeHandoff || (!summary && headBeforeHandoff === a.reportedHead)) continue;
+        if (!summary && !a.republishRequested) {
+          if (m.stopReason !== "end_turn") continue;
+          if (!m.handoffReminderSent && d.canStartInboxTurn(sid)) {
+            d.store.updateMeta(sid, { handoffReminderSent: true });
+            d.reply(sid, `请确认本轮开发结果并通过 Loop 工具交接。如果仍有可完成的工作，请继续。${progressInstruction(a.taskProgressDir)}`);
+          } else if (m.handoffReminderSent) {
+            await blockWorkHandoff(ctx, sid, a, headBeforeHandoff, "本轮尚未提交开发交接，回复智能体后可继续。");
+          }
+          continue;
+        }
+        try {
+          await commitLeftovers(wt, `loop: ${a.title}`);
+        } catch (error) {
+          log(`补提交失败（会话 ${sid}）：${(error as Error).message}`);
+          a.retryAt = Date.now() + 20_000;
+          continue;
+        }
         const head = currentHead(m.cwd);
-        if (!head || head === a.reportedHead) continue;
+        if (!head) continue;
         if (
           a.technicalPlan &&
           m.planResultPending?.head === head &&
           m.planResultPending.round === a.round
         ) {
-          await reportImplementation(ctx, sid, a, head);
+          await reportImplementation(ctx, sid, a, head, summary);
           continue;
         }
         const cmds = projectCommands(m.cwd);
@@ -530,9 +552,9 @@ export async function serve(opts: ServeOptions): Promise<(() => Promise<void>) |
               output: tail(r.output),
             },
           });
-          if (a.delivery && (r.code !== 0 || r.timedOut)) {
-            a.reportedHead = head;
-            d.reply(sid, `项目测试未通过。请修复、重新验证并提交改动。\n${tail(r.output, 3000)}`);
+          if (r.code !== 0 || r.timedOut) {
+            a.republishRequested = false;
+            d.reply(sid, `项目测试未通过。请修复、重新验证并交接。\n${tail(r.output, 3000)}${progressInstruction(a.taskProgressDir)}`);
             continue;
           }
         }
@@ -546,6 +568,10 @@ export async function serve(opts: ServeOptions): Promise<(() => Promise<void>) |
               output: tail(r.output),
             },
           });
+        }
+        if (currentHead(m.cwd) !== head || gitOut(m.cwd, ["status", "--porcelain"]).trim()) {
+          await blockWorkHandoff(ctx, sid, a, head, "交接检查改变了工作树，请检查改动后重新交接。");
+          continue;
         }
         try {
           const pub = await publishBranch({
@@ -562,30 +588,13 @@ export async function serve(opts: ServeOptions): Promise<(() => Promise<void>) |
             if (pub.created)
               log(`已创建 PR #${pub.pr.number}（${pub.pr.url}）`);
             a.pr = pub.pr;
+            if (pub.head !== head || gitOut(m.cwd, ["status", "--porcelain"]).trim()) {
+              await blockWorkHandoff(ctx, sid, a, head, "交接过程中工作树发生了变化，请重新检查并提交开发交接。");
+              continue;
+            }
           } else {
-            // 分支相对主分支没有新提交：常见于智能体报错（429、凭证）后空跑一轮。
-            // 不能让它进入“待审核但没有 PR”，否则页面只能反复点“重新推送并创建 PR”，永远建不出来。
-            const report = lastAgentReport(d, sid, 600)
-              .replace(/\s+/g, " ")
-              .trim();
-            const reason = `本轮没有产生新的提交，无法创建 PR。智能体最后输出：${report || "（没有输出）"}`;
-            d.store.append(sid, {
-              kind: "check",
-              payload: { name: "publish", ok: false, output: reason },
-            });
-            const marked = await ctx.gw.call(
-              "POST",
-              `/api/daemon/tasks/${a.taskId}/needs-you`,
-              {
-                daemonId: ctx.daemonId,
-                leaseId: a.leaseId,
-                reason: reason.slice(0, 1500),
-              },
-            );
-            if (marked.status !== 200)
-              log(`标记“需要你”失败（${marked.status}）`);
-            else log(`任务 ${a.taskId} 本轮没有提交，已转人工处理`);
-            a.reportedHead = head;
+            const reason = "工作树相对目标分支没有新提交，无法创建 PR/MR。请确认改动是否已合入，或补充这轮要做的事。";
+            await blockWorkHandoff(ctx, sid, a, head, reason);
             continue;
           }
         } catch (e) {
@@ -618,10 +627,10 @@ export async function serve(opts: ServeOptions): Promise<(() => Promise<void>) |
               round: a.round,
               head,
               pr: a.pr,
-              markdown: `## 实际改动与验证\n${lastAgentReport(d, sid, 59000)}\n\n提交：${head}\nPR：${a.pr?.url ?? "尚未创建"}`,
+              markdown: `## 实际改动与验证\n${summary ?? lastAgentReport(d, sid, 59000)}\n\n提交：${head}\nPR：${a.pr?.url ?? "尚未创建"}`,
             },
           });
-        await reportImplementation(ctx, sid, a, head);
+        await reportImplementation(ctx, sid, a, head, summary);
       }
 
       // 5b. 卡住检测：运行中长时间没有输出，升级为"需要你"（不静默等待）
@@ -753,6 +762,7 @@ async function forwardEvents(
       {
         daemonId: ctx.daemonId,
         leaseId: a.leaseId,
+        explicitWorkHandoff: true,
         events: batch.map((e) => ({
           seq: e.seq,
           kind: e.kind,
@@ -774,9 +784,7 @@ async function forwardEvents(
 }
 
 /** 工具只提交意图。等工作轮结束并回传会话状态后，才由网关推进任务。 */
-async function handleTaskProgress(ctx: Ctx, sid: string, a: ActiveSession, cwd: string): Promise<boolean> {
-  const report = readProgress(a.taskProgressDir);
-  if (!report) return false;
+async function handleTaskProgress(ctx: Ctx, sid: string, a: ActiveSession, cwd: string, report: ProgressReport): Promise<boolean> {
   if (a.forwarded < ctx.d.store.lastSeq(sid)) return true;
   if (report.action === "resume_production") {
     const changes = await git(cwd, "status", "--porcelain");
@@ -784,7 +792,7 @@ async function handleTaskProgress(ctx: Ctx, sid: string, a: ActiveSession, cwd: 
     if (!a.delivery || changes.trim() || ahead.trim() !== "0") {
       clearProgress(a.taskProgressDir);
       ctx.d.store.append(sid, { kind: "check", payload: { name: "publish", ok: false,
-        output: "继续生产部署需要已合入的版本和干净的工作树。有代码改动时会走正常提交和发布。" } });
+        output: "继续生产部署需要已合入的版本和干净的工作树。请用 development_complete 交接代码改动。" } });
       return false;
     }
   }
@@ -808,11 +816,25 @@ async function handleTaskProgress(ctx: Ctx, sid: string, a: ActiveSession, cwd: 
   return true;
 }
 
+async function blockWorkHandoff(ctx: Ctx, sid: string, a: ActiveSession, head: string, summary: string) {
+  const result = await ctx.gw.call("POST", `/api/daemon/tasks/${a.taskId}/progress`, {
+    daemonId: ctx.daemonId, leaseId: a.leaseId, sessionId: sid, round: a.round, action: "blocked", summary,
+  });
+  if (result.status === 200 || result.status === 409) {
+    clearProgress(a.taskProgressDir);
+    a.reportedHead = head;
+    a.republishRequested = false;
+    return;
+  }
+  a.retryAt = Date.now() + 20_000;
+}
+
 async function reportImplementation(
   ctx: Ctx,
   sid: string,
   a: ActiveSession,
   head: string,
+  summary: string | null,
 ): Promise<void> {
   const meta = ctx.d.store.getMeta(sid)!;
   if (a.technicalPlan) {
@@ -840,21 +862,29 @@ async function reportImplementation(
       return;
     }
   }
-  const rep = await ctx.gw.call("POST", `/api/daemon/sessions/${sid}/head`, {
+  const rep = await ctx.gw.call<{ error?: string }>("POST", `/api/daemon/sessions/${sid}/head`, {
     daemonId: ctx.daemonId,
     leaseId: a.leaseId,
     head,
     branch: meta.branch,
     prNumber: a.pr?.number ?? null,
     prUrl: a.pr?.url ?? null,
+    ...(summary ? { completion: { round: a.round, summary } } : {}),
   });
   if (rep.status === 200) {
+    clearProgress(a.taskProgressDir);
+    a.republishRequested = false;
     a.reportedHead = head;
     ctx.d.store.updateMeta(sid, {
       planResultPending: undefined,
       planResultHash: head,
     });
-  } else if (rep.status === 409) markLost(ctx.d, sid, a, ctx.log);
+  } else if (rep.status === 409 && !summary) {
+    markLost(ctx.d, sid, a, ctx.log);
+  } else {
+    a.retryAt = Date.now() + 20_000;
+    ctx.log(`交接结果尚未保存（${rep.status}）：${rep.data?.error ?? "将重试"}`);
+  }
 }
 
 async function planState(
@@ -1134,7 +1164,7 @@ async function startOrReattach(ctx: Ctx, claim: Claim): Promise<void> {
         const head = await startNewRound(meta.cwd, t.mainRef);
         const branch = t.delivery ? `loop/${branchBase(t.id, t.title)}-r${round}` : meta.branch;
         if (branch !== meta.branch) await git(meta.cwd, "switch", "-C", branch);
-        d.store.updateMeta(sid, { base: head, branch, round, planResultPending: undefined });
+        d.store.updateMeta(sid, { base: head, branch, round, handoffReminderSent: undefined, planResultPending: undefined });
         meta.base = head;
         meta.branch = branch;
         forwarded = d.store.read(sid).reduce((m, e) => Math.max(m, e.seq), -1);

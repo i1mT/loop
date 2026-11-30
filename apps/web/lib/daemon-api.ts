@@ -305,6 +305,7 @@ async function ensureSession(
 export async function transitionTo(
   taskId: string,
   state: SessionState,
+  explicitWorkHandoff = false,
 ): Promise<{ stage: Stage; rejected: boolean }> {
   const task = await getTask(taskId);
   if (!task) return { stage: "failed", rejected: true };
@@ -333,7 +334,7 @@ export async function transitionTo(
   // 审核已通过、正在发布：阶段只由发布结果推进，会话事件（迟到的 idle、被取消等）不能改动
   if (task.stage === "approved" || task.stage === "publishing" || isDeliveryStage(task.stage))
     return { stage: task.stage, rejected: false };
-  if (state === "idle" && await getDelivery(db, task.id, task.round)) return { stage: task.stage, rejected: false };
+  if (state === "idle" && (explicitWorkHandoff || await getDelivery(db, task.id, task.round))) return { stage: task.stage, rejected: false };
   const r = nextTaskStage(task.stage, state);
   if (r.stage === task.stage) return r;
   await setStage(taskId, r.stage);
@@ -414,6 +415,7 @@ export async function ingestEvents(
   leaseId: string,
   daemonId: string,
   raw: { seq: number; kind: string; payload: unknown; at: number }[],
+  explicitWorkHandoff = false,
 ): Promise<IngestResult> {
   const db = await getDb();
   const lease = await db
@@ -479,7 +481,7 @@ export async function ingestEvents(
       .prepare(`UPDATE sessions SET state=?, updated_at=? WHERE id=?`)
       .bind(state, now(), sessionId)
       .run();
-    const r = await transitionTo(lease.task_id, state);
+    const r = await transitionTo(lease.task_id, state, explicitWorkHandoff);
     if (r.rejected) rejectedStageChanges++;
   }
   return {
@@ -525,6 +527,7 @@ export async function reportHead(
   daemonId: string,
   head: string,
   pr: PrInfo = {},
+  completion?: { round: number; summary: string },
 ): Promise<IngestResult> {
   if (!/^[0-9a-f]{7,40}$/.test(head))
     return { ok: false, status: 400, error: "head 必须是提交哈希" };
@@ -536,6 +539,41 @@ export async function reportHead(
   if (!row) return { ok: false, status: 404, error: "会话不存在" };
   if (!(await checkLease(leaseId, daemonId, row.task_id)))
     return { ok: false, status: 409, error: "租约已失效" };
+  if (completion) {
+    if (!pr.prNumber || !Number.isSafeInteger(pr.prNumber) || pr.prNumber < 1) {
+      return { ok: false, status: 400, error: "开发交接需要任务 PR/MR" };
+    }
+    const at = now();
+    const result = await stageChange(db, db.prepare(`WITH work AS (
+      SELECT t.id, CASE WHEN d.task_id IS NOT NULL THEN 'preview_deploy'
+        WHEN t.release_review=1 THEN 'reviewing' ELSE 'approved' END AS next
+      FROM tasks t JOIN leases l ON l.task_id=t.id
+      JOIN sessions s ON s.task_id=t.id AND s.id=?
+      LEFT JOIN task_delivery d ON d.task_id=t.id AND d.round=t.round
+      LEFT JOIN task_plan_rounds p ON p.task_id=t.id AND p.round=t.round
+      WHERE t.id=? AND t.round=? AND t.stage IN ('running','needs_you','reviewing','plan_approved')
+        AND l.id=? AND l.daemon_id=? AND l.released=0 AND l.expires_at>?
+        AND (t.plan_review=0 OR t.plan_approved=1)
+        AND (p.task_id IS NULL OR p.phase='implementing')
+        AND NOT (t.stage='reviewing' AND t.head_sha IS NOT DISTINCT FROM ? AND t.pr_number IS NOT DISTINCT FROM ?)
+        AND NOT EXISTS (SELECT 1 FROM inbox i WHERE i.delivered_at IS NULL AND (i.task_id=t.id OR i.session_id=s.id))
+      FOR UPDATE OF t,l
+    ), moved AS (
+      UPDATE tasks t SET stage=w.next,head_sha=?,branch=?,pr_number=?,pr_url=?,error=NULL,updated_at=?,
+        approved_sha=CASE WHEN w.next='approved' THEN ? ELSE NULL END
+      FROM work w WHERE t.id=w.id RETURNING t.id
+    ) INSERT INTO notifications(task_id,kind,body,created_at)
+      SELECT id,'development_complete',?,? FROM moved`)
+      .bind(sessionId, row.task_id, completion.round, leaseId, daemonId, at, head, pr.prNumber, head, pr.branch ?? null, pr.prNumber,
+        pr.prUrl ?? null, at, head, completion.summary, at), row.task_id, completion.summary);
+    if (result.rowCount === 1) return { ok: true, status: 200 };
+    const saved = await getTask(row.task_id);
+    if (saved?.round === completion.round && saved.head_sha === head && saved.pr_number === pr.prNumber &&
+      (saved.stage === "reviewing" || saved.stage === "approved" || saved.stage === "publishing" || isDeliveryStage(saved.stage))) {
+      return { ok: true, status: 200 };
+    }
+    return { ok: false, status: 409, error: "任务阶段、轮次或待处理消息已变化，请继续处理后重新交接" };
+  }
   // 只在工作相关阶段接受提交回传：发布或已批准之后，头提交不能再被改写（审核对象已经固定）
   const current = await getTask(row.task_id);
   if (

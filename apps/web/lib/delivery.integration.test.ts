@@ -42,7 +42,12 @@ for (const recovery of ["人工", "智能体"]) test(`交付流程：本地技�
   assert.equal(await approveTechnicalPlan(db, task.id, 1), true);
   await db.prepare("UPDATE tasks SET stage='running' WHERE id=?").bind(task.id).run();
   await db.prepare("INSERT INTO sessions(id,task_id,agent,state,created_at,updated_at) VALUES(?,?,'grok','idle',?,?)").bind(id, task.id, Date.now(), Date.now()).run();
-  assert.equal((await reportHead(id, work.leaseId, id, sha, { branch: "loop/demo", prNumber: 1 })).ok, true);
+  const completion = { round: 1, summary: "已完成改动并验证" };
+  const pr = { branch: "loop/demo", prNumber: 1 };
+  assert.equal((await reportHead(id, work.leaseId, id, sha, pr, { ...completion, round: 2 })).status, 409);
+  assert.equal((await reportHead(id, work.leaseId, id, sha, pr, completion)).ok, true);
+  assert.equal((await reportHead(id, work.leaseId, id, sha, pr, completion)).ok, true);
+  assert.equal((await db.prepare("SELECT count(*) AS count FROM notifications WHERE task_id=? AND kind='development_complete'").bind(task.id).first())?.count, 1);
   const preview = (await claim(id, [task.id], true, true))!;
   assert.equal(preview.leaseId, work.leaseId);
   assert.equal(preview.task.job, "delivery");

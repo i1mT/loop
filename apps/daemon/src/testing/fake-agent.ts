@@ -59,11 +59,18 @@ async function ask(client: Client, sessionId: string, toolCall: Record<string, u
 async function runPrompt(sessionId: string, text: string, client: Client): Promise<{ stopReason: acp.StopReason }> {
   const cwd = cwds.get(sessionId) ?? process.cwd();
 
-  if (text.includes("fixture-progress:")) {
-    const action = text.includes("fixture-progress:blocked") ? "blocked" : "resume_production";
-    if (text.includes("fixture-progress:dirty")) writeFileSync(join(cwd, "progress-fixture.txt"), "待发布的改动\n");
-    await reportToLoop(sessionId, { action, summary: "独立测试任务的说明" });
-    await say(client, sessionId, "已提交任务推进请求。");
+  const progress = text.match(/fixture-progress:(blocked|resume|dirty|complete|text-only)/)?.[1];
+  if (progress) {
+    if (["dirty", "complete", "text-only"].includes(progress)) {
+      writeFileSync(join(cwd, "progress-fixture.txt"), "待发布的改动\n");
+    }
+    if (progress === "text-only") {
+      await say(client, sessionId, "开发已完成，可以部署。");
+    } else {
+      const action = progress === "complete" ? "development_complete" : progress === "blocked" ? "blocked" : "resume_production";
+      await reportToLoop(sessionId, { action, summary: "独立测试任务的说明" });
+      if (progress !== "complete") await say(client, sessionId, "已提交任务推进请求。");
+    }
     return { stopReason: "end_turn" };
   }
 
@@ -76,12 +83,12 @@ async function runPrompt(sessionId: string, text: string, client: Client): Promi
     }
     if (text.includes("【Loop 方案执行")) {
       writeFileSync(join(cwd, "delivery-fixture.txt"), "example\n");
-      await say(client, sessionId, "已完成一次性仓库的改动。");
+      await reportToLoop(sessionId, { action: "development_complete", summary: "已完成一次性仓库的改动。" });
       return { stopReason: "end_turn" };
     }
     if (process.env.FAKE_PRODUCTION_REPAIR && text.startsWith("生产验证失败")) {
       writeFileSync(join(cwd, "production-fix.txt"), "fixed\n");
-      await say(client, sessionId, "已完成生产回归修复。");
+      await reportToLoop(sessionId, { action: "development_complete", summary: "已完成生产回归修复。" });
       return { stopReason: "end_turn" };
     }
     if (text.includes("环境流水线已成功") && text.includes("fixture password")) {

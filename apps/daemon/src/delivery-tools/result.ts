@@ -18,7 +18,7 @@ export function validateReport(input: unknown): TestReport {
 }
 
 export const PROGRESS_TOOL = "report_task_progress";
-export const PROGRESS_ACTIONS = ["blocked", "resume_production"] as const;
+export const PROGRESS_ACTIONS = ["development_complete", "blocked", "resume_production"] as const;
 export interface ProgressReport {
   action: typeof PROGRESS_ACTIONS[number];
   summary: string;
@@ -26,7 +26,7 @@ export interface ProgressReport {
 
 export function validateProgress(input: unknown): ProgressReport {
   const { action, summary } = (input ?? {}) as Partial<ProgressReport>;
-  if (!action || !PROGRESS_ACTIONS.includes(action)) throw new Error("action 必须是 blocked 或 resume_production");
+  if (!action || !PROGRESS_ACTIONS.includes(action)) throw new Error(`action 必须是 ${PROGRESS_ACTIONS.join("、")} 之一`);
   if (typeof summary !== "string" || !summary.trim() || summary.length > 1500)
     throw new Error("summary 必须是 1 至 1500 个字符的说明");
   return { action, summary: summary.trim() };

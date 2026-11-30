@@ -20,14 +20,14 @@ if (mode === "submit" || mode === "submit-progress") {
   server.setRequestHandler(ListToolsRequestSchema, () => ({
     tools: [{
       name,
-      description: progress ? "报告工作会话的阻碍，或请求继续部署已经合入 main 的版本。" : "提交本次 Loop 环境测试的最终结论。待测试完成后调用。",
+      description: progress ? "交接已完成的开发、报告阻碍，或请求继续生产部署。" : "提交本次 Loop 环境测试的最终结论。待测试完成后调用。",
       inputSchema: {
         type: "object",
         properties: {
           [field]: { type: "string", enum: [...(progress ? PROGRESS_ACTIONS : VERDICTS)] },
           summary: {
             type: "string", minLength: 1, maxLength: progress ? 1500 : 8000,
-            description: progress ? "说明需要谁做什么，或外部问题如何修复、验证了什么。请勿包含凭证。" : "测试内容、结果及未验证的项目。失败时包含复现步骤，受阻时说明所需条件。",
+            description: progress ? "说明改动和验证结果、需要谁做什么，或已验证的外部修复。请勿包含凭证。" : "测试内容、结果及未验证的项目。失败时包含复现步骤，受阻时说明所需条件。",
           },
         },
         required: [field, "summary"],
