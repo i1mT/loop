@@ -43,6 +43,7 @@ export async function claim(
   version?: string,
   supportsPreviewRepair = false,
   supportsSeed = false,
+  supportsDeliveryRetry = false,
 ): Promise<{
   task: Record<string, unknown>;
   leaseId: string;
@@ -50,7 +51,7 @@ export async function claim(
 } | null> {
   const db = await getDb();
   const t = now();
-  const capabilities = { technicalPlan: supportsTechnicalPlan, delivery: supportsDelivery, seed: supportsSeed };
+  const capabilities = { technicalPlan: supportsTechnicalPlan, delivery: supportsDelivery, seed: supportsSeed, deliveryRetry: supportsDeliveryRetry };
   // 新版可重跑因旧版未识别测试结论而停住的预览测试。
   const legacyPreviewFailure = supportsPreviewRepair
     ? ` OR (t.stage='preview_test' AND t.error='智能体没有返回明确的测试通过结果' AND d.state->>'previewSha' IS NOT NULL)`
@@ -159,6 +160,7 @@ export async function claim(
     expiresAt,
     task: {
       id: task.id,
+      stage: task.stage,
       title: task.title,
       body: task.body,
       agent: task.agent,
@@ -650,22 +652,37 @@ export async function markTaskNeedsYou(
   leaseId: string,
   daemonId: string,
   reason: string,
+  origin?: { round: number; sessionId: string },
 ): Promise<{ ok: boolean; status: number; error?: string }> {
   const db = await getDb();
   if (!(await checkLease(leaseId, daemonId, taskId)))
     return { ok: false, status: 409, error: "租约已失效" };
   const task = await getTask(taskId);
   if (!task) return { ok: false, status: 404, error: "任务不存在" };
+  if (origin && (task.round !== origin.round || !["running", "needs_you", "reviewing", "plan_approved"].includes(task.stage)))
+    return { ok: false, status: 409, error: "工作阶段或轮次已变化" };
   if (["published", "failed", "cancelled", "rejected"].includes(task.stage))
     return { ok: false, status: 409, error: "任务已经结束" };
   const text = reason.slice(0, 2000);
-  await db
-    .prepare(
-      `UPDATE tasks SET stage='needs_you', error=?, updated_at=? WHERE id=?`,
-    )
-    .bind(text, now(), taskId)
-    .run();
-  await notify(taskId, "needs_you", text);
+  const at = now();
+  const sessionId = origin?.sessionId ?? null;
+  const result = await db.prepare(`WITH eligible AS (
+    SELECT t.id,t.stage,t.error FROM tasks t JOIN leases l ON l.task_id=t.id
+    WHERE t.id=? AND t.stage=? AND t.round=?
+      AND l.id=? AND l.daemon_id=? AND l.released=0 AND l.expires_at>?
+      AND (?::text IS NULL OR EXISTS (
+        SELECT 1 FROM sessions s WHERE s.id=? AND s.state='idle' AND s.id=(
+          SELECT id FROM sessions WHERE task_id=t.id ORDER BY created_at DESC LIMIT 1
+        )
+      )) FOR UPDATE OF t,l
+  ), moved AS (
+    UPDATE tasks t SET stage='needs_you',error=?,updated_at=? FROM eligible e
+    WHERE t.id=e.id AND (e.stage<>'needs_you' OR e.error IS DISTINCT FROM ?) RETURNING t.id
+  ), notified AS (
+    INSERT INTO notifications(task_id,kind,body,created_at) SELECT id,'needs_you',?,? FROM moved
+  ) SELECT id FROM eligible`)
+    .bind(taskId, task.stage, task.round, leaseId, daemonId, at, sessionId, sessionId, text, at, text, text, at).first();
+  if (!result) return { ok: false, status: 409, error: "任务已变化或租约已失效" };
   return { ok: true, status: 200 };
 }
 

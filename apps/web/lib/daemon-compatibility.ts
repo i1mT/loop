@@ -22,6 +22,10 @@ const requirements: Record<DaemonCapability, { task: string; project: string }> 
     task: "(t.seed_sha IS NOT NULL)",
     project: "FALSE",
   },
+  deliveryRetry: {
+    task: "EXISTS (SELECT 1 FROM task_delivery d WHERE d.task_id=t.id AND d.round=t.round AND d.state->>'retryDeployment' IS NOT NULL)",
+    project: "FALSE",
+  },
 };
 const capabilityNames = Object.keys(DAEMON_CAPABILITIES) as DaemonCapability[];
 

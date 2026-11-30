@@ -6,14 +6,14 @@ import { migrate } from "./migrations.ts";
 import { createProject, createTask, getTask, updateProject } from "./tasks.ts";
 import { hello } from "./machines.ts";
 import { taskDaemonUpdate } from "./daemon-compatibility.ts";
-import { claim, reportHead } from "./daemon-api.ts";
-import { deliveryAction, deliveryCandidates, getDelivery, previousProductionRecovery, reportDelivery } from "./delivery.ts";
+import { ackInbox, claim, markTaskNeedsYou, reportHead } from "./daemon-api.ts";
+import { deliveryAction, deliveryCandidates, getDelivery, getDeliveryRetry, previousProductionRecovery, reportDelivery, resumeProductionDelivery } from "./delivery.ts";
 import { acceptTechnicalPlan, approveTechnicalPlan, getTechnicalPlan } from "./task-plan/service.ts";
 import { processTaskPlans } from "./task-plan/process.ts";
 
 const url = process.env.DATABASE_URL;
 
-test("交付流程：本地技术方案、预览合入、共享发布与租约恢复", { skip: !url }, async () => {
+for (const recovery of ["人工", "智能体"]) test(`交付流程：本地技术方案、预览合入、共享发布与${recovery}恢复`, { skip: !url }, async () => {
   const db = new Db(url!);
   await migrate(db);
   useDb(db);
@@ -93,11 +93,16 @@ test("交付流程：本地技术方案、预览合入、共享发布与租约�
   assert.equal(await reportDelivery(regression.leaseId, { ...fromProduction, stage: "production_test", next: "production_test", state: {}, error: "回归失败" }), true);
   assert.equal(await claim(id, [], true, true), null);
   assert.equal((await getTask(task.id))?.merge_sha, sha);
+  assert.deepEqual(await getDeliveryRetry(db, task.id), { action: "retry", round: 1 });
+  assert.equal(await deliveryAction(task.id, "retry", undefined, undefined, undefined, 2), false);
   assert.equal(await deliveryAction(task.id, "retry"), true);
   const retry = (await claim(id, [], true, true))!;
   const repairProduction = {
     ...fromProduction, stage: "production_test", next: "running", repairProduction: true,
-    repair: "生产回归失败，请到 dev 修复", state: { productionResult: "发现生产问题", repairCount: 2, repairReasons: ["same-report"] },
+    repair: "生产回归失败，请到 dev 修复", state: {
+      productionResult: "发现生产问题", repairCount: 2, repairReasons: ["same-report"],
+      recovery: [{ environment: "production", sha, action: "repair", reason: "发现生产问题" }],
+    },
   } satisfies Parameters<typeof reportDelivery>[1];
   assert.equal(await reportDelivery(retry.leaseId, repairProduction), true);
   assert.equal(await reportDelivery(retry.leaseId, repairProduction), false);
@@ -111,5 +116,43 @@ test("交付流程：本地技术方案、预览合入、共享发布与租约�
   assert.equal(followUp.task.mainRef, "dev");
   assert.equal(followUp.task.sessionId, id);
   assert.equal(followUp.task.prNumber, null);
+  assert.equal((await markTaskNeedsYou(task.id, followUp.leaseId, id, "本轮未生成提交")).ok, true);
+  assert.equal(await getDeliveryRetry(db, task.id), null, "原会话还有待投递的修复消息");
+  assert.equal(await resumeProductionDelivery(task.id, 2, sha), false);
+  const repairMessage = await db.prepare("SELECT id FROM inbox WHERE task_id=? AND delivered_at IS NULL").bind(task.id).first<{ id: number }>();
+  await ackInbox(repairMessage!.id);
+  assert.deepEqual(await getDeliveryRetry(db, task.id), { action: "resume-production", round: 2, sha });
+  assert.equal(await resumeProductionDelivery(task.id, 1, sha), false);
+  assert.equal(await resumeProductionDelivery(task.id, 2, "b".repeat(40)), false);
+  await db.prepare("UPDATE tasks SET head_sha=? WHERE id=?").bind("b".repeat(40), task.id).run();
+  assert.equal(await resumeProductionDelivery(task.id, 2, sha), false, "修复已产生新提交时不能回到之前的版本");
+  await db.prepare("UPDATE tasks SET head_sha=NULL WHERE id=?").bind(task.id).run();
+  const agent = { daemonId: id, leaseId: followUp.leaseId, sessionId: id, summary: "已验证外部权限" };
+  if (recovery === "智能体") {
+    await db.prepare("UPDATE tasks SET stage='running',error=NULL WHERE id=?").bind(task.id).run();
+    assert.equal(await resumeProductionDelivery(task.id, 1, agent), false);
+    assert.equal(await resumeProductionDelivery(task.id, 2, { ...agent, leaseId: regression.leaseId }), false);
+    assert.equal(await resumeProductionDelivery(task.id, 2, { ...agent, sessionId: crypto.randomUUID() }), false);
+  }
+  const request = recovery === "人工" ? sha : agent;
+  const resumes = await Promise.all([resumeProductionDelivery(task.id, 2, request), resumeProductionDelivery(task.id, 2, request)]);
+  assert.deepEqual(resumes.sort(), [false, true]);
+  assert.equal((await markTaskNeedsYou(task.id, followUp.leaseId, id, "过期的修复结果")).ok, false);
+  assert.equal(await claim(id, [], true, true), null, "旧守护进程不能接手手动重跑");
+  assert.deepEqual((await taskDaemonUpdate(db, task.id))?.missing, ["deliveryRetry"]);
+  const resumed = (await claim(id, [], true, true, [], undefined, true, false, true))!;
+  assert.equal(resumed.task.sessionId, id);
+  assert.equal(resumed.task.round, 2);
+  assert.equal(resumed.task.job, "delivery");
+  assert.notEqual(resumed.leaseId, followUp.leaseId);
+  const checkpoint = (await getDelivery(db, task.id, 2))!.state;
+  assert.equal(checkpoint.productionMerge, sha);
+  assert.equal(checkpoint.productionApproval, sha);
+  assert.ok(checkpoint.retryDeployment);
+  assert.deepEqual(await previousProductionRecovery(db, task.id, 2), previousProduction);
+  assert.equal(await reportDelivery(resumed.leaseId, { ...fromProduction, round: 2, next: "production_test", state: { retryDeployment: null, productionSha: sha } }), true);
+  const finalTest = (await claim(id, [], true, true, [], undefined, true, false, true))!;
+  assert.equal(await reportDelivery(finalTest.leaseId, { ...fromProduction, round: 2, stage: "production_test", next: "published", state: { productionResult: "发布通过" } }), true);
+  assert.equal((await getTask(task.id))?.stage, "published");
   await db.close();
 });

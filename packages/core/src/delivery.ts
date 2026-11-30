@@ -37,6 +37,7 @@ export interface DeliveryRecovery {
   runId?: string;
   attempt?: string;
   retryKey?: string;
+  requestId?: string;
   sentAt?: number;
   action: "retry" | "repair" | "blocked";
   reason: string;
@@ -50,6 +51,7 @@ export interface ReleaseRequest {
 }
 
 export interface DeliveryState {
+  retryDeployment?: string | null;
   previewMerge?: string | null;
   includedPreviewMerge?: string;
   repairCount?: number;

@@ -11,6 +11,7 @@ import {
   type SessionMcpServers,
 } from "./acp/agent-conn.ts";
 import { BUILTIN_SPECS } from "./agents.ts";
+import { clearProgress, progressTools } from "./delivery-tools/progress.ts";
 import { decide } from "./policy.ts";
 import { applyModelConfig, type ConfigOption } from "./agent-options.ts";
 import { SessionStore, type SessionMeta, type SessionState } from "./store.ts";
@@ -64,6 +65,7 @@ export interface StartInput {
   agent: string;
   prompt: string;
   analysisOnly?: boolean;
+  taskProgressDir?: string;
   mainRef?: string;
   /** 模型与思考程度（空表示智能体默认） */
   model?: string | null;
@@ -113,6 +115,7 @@ export class LoopDaemon extends EventEmitter {
       branch: wt.branch,
       base: wt.base,
       analysisOnly: input.analysisOnly,
+      taskProgressDir: input.taskProgressDir,
       model: input.model ?? null,
       effort: input.effort ?? null,
     });
@@ -120,6 +123,7 @@ export class LoopDaemon extends EventEmitter {
     const { sessionId, configOptions } = await conn.newSession(
       wt.path,
       spec.mode,
+      input.taskProgressDir ? progressTools(input.taskProgressDir) : undefined,
     );
     this.store.updateMeta(meta.id, { externalId: sessionId });
     await this.applyConfig(
@@ -301,6 +305,10 @@ export class LoopDaemon extends EventEmitter {
     const live = this.live.get(id);
     const meta = this.store.getMeta(id);
     if (!live || !meta?.externalId) return;
+    if (meta.taskProgressDir) {
+      clearProgress(meta.taskProgressDir);
+      this.store.updateMeta(id, { stopReason: null });
+    }
     this.store.append(id, { kind: "message", payload: { role: "user", text } });
     live.turnOutput = false;
     try {
@@ -497,7 +505,7 @@ export class LoopDaemon extends EventEmitter {
     };
     const conn = await this.open(id, this.spec(meta.agent), wt);
     try {
-      await conn.restoreSession(meta.externalId, meta.cwd, mcpServers);
+      await conn.restoreSession(meta.externalId, meta.cwd, mcpServers ?? (meta.taskProgressDir ? progressTools(meta.taskProgressDir) : undefined));
     } catch (error) {
       const live = this.live.get(id)!;
       live.closing = true;

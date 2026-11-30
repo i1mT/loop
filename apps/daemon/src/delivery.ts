@@ -43,7 +43,8 @@ export async function advanceDelivery(ctx: DeliveryContext): Promise<DeliverySte
   const { state, stage, settings, forge, githubRepo, repoDir, wt } = ctx;
   const step = (next: Stage = stage, data: DeliveryState = {}, rest: Partial<DeliveryStep> = {}): DeliveryStep => ({ next, state: data, ...rest });
   const fetch = () => forge.fetch(repoDir);
-  if (state.productionMerge && ["preview_deploy", "preview_test", "production_review"].includes(stage)) return step("production_deploy", { productionMerge: state.productionMerge, release: state.release });
+  const clearRetry = state.retryDeployment ? { retryDeployment: null } : {};
+  if (state.productionMerge && ["preview_deploy", "preview_test", "production_review"].includes(stage)) return step("production_deploy", { productionMerge: state.productionMerge, release: state.release, ...clearRetry });
   if (stage === "preview_deploy" && !state.previewMerge) {
     if (!ctx.prNumber || !ctx.head) throw new Error("缺少任务 PR/MR 或提交");
     let head = ctx.head;
@@ -72,19 +73,22 @@ export async function advanceDelivery(ctx: DeliveryContext): Promise<DeliverySte
     let run = await forge.pipeline({ ...query, sha: candidate });
     let deployedSha = candidate;
     if (!run && candidate !== sha) {
-      const previous = await forge.pipeline({ ...query, sha });
-      if (previous?.status === "success") {
-        run = previous;
-        deployedSha = sha;
+      const previousSha = state.retryDeployment ? (preview ? state.previewSha : state.productionSha) ?? sha : sha;
+      if (previousSha !== candidate) {
+        const previous = await forge.pipeline({ ...query, sha: previousSha });
+        if (previous?.status === "success" || (state.retryDeployment && previous)) {
+          run = previous;
+          deployedSha = previousSha;
+        }
       }
     }
     const data = preview ? { previewRun: run, previewSha: deployedSha } : { productionRun: run, productionSha: deployedSha };
-    if (!run || run.status === "pending") return step(stage, data, { delay: true });
+    if (!run || run.status === "pending") return step(stage, { ...data, ...clearRetry }, { delay: true });
     if (run.status === "failed" || run.status === "cancelled") {
       return recoverPipeline(ctx, { ...query, sha: deployedSha }, run, data);
     }
-    if (run.status === "skipped") return step(stage, data, { error: "部署流水线已跳过。请检查流水线触发条件。" });
-    return step(preview ? "preview_test" : "production_test", data);
+    if (run.status === "skipped") return step(stage, { ...data, ...clearRetry }, { error: "部署流水线已跳过。请检查流水线触发条件。" });
+    return step(preview ? "preview_test" : "production_test", { ...data, ...clearRetry });
   }
   if (stage === "preview_test" || stage === "production_test") {
     const preview = stage === "preview_test";
@@ -197,23 +201,38 @@ async function recoverPipeline(ctx: DeliveryContext, query: PipelineQuery, run: 
   const { forge, stage } = ctx;
   const environment = query.branch === "dev" ? "preview" : "production";
   const history = ctx.state.recovery ?? [];
+  const requestId = ctx.state.retryDeployment;
+  const clearRetry = requestId ? { retryDeployment: null } : {};
   const block = (reason: string): DeliveryStep => ({
-    next: stage, state: { ...state, recovery: [...history, { environment, sha: query.sha, runId: run.id, action: "blocked", reason }] }, error: reason,
+    next: stage, state: { ...state, ...clearRetry, recovery: [...history, { environment, sha: query.sha, runId: run.id, action: "blocked", reason }] }, error: reason,
   });
   const input = { ...query, id: run.id };
-  if (!forge.pipelineFailure) return block("无法读取此流水线的失败步骤，请查看流水线日志。");
-  const failure = await forge.pipelineFailure(input).catch((error: unknown) => ({ error: String(error).split("\n")[0] }));
-  if ("error" in failure) return block(`无法读取流水线日志。${failure.error}`);
-  const reason = [`流水线 ${run.url}`, `失败步骤 ${failure.reason}`, failure.logs].filter(Boolean).join("\n");
-  if (failure.kind === "code") return requestRepair(ctx, environment, query.sha, reason, state, run.id);
-  if (failure.kind !== "transient" || !forge.retryPipeline || (!run.attempt && !failure.retryKey)) return block(reason);
-  if (await ref(ctx.repoDir, query.branch) !== query.sha) {
+  const failure = await forge.pipelineFailure?.(input).catch((error: unknown) => ({ error: String(error).split("\n")[0] }));
+  const details = failure && !("error" in failure) ? failure : null;
+  const reason = details
+    ? [`流水线 ${run.url}`, `失败步骤 ${details.reason}`, details.logs].filter(Boolean).join("\n")
+    : failure && "error" in failure ? `无法读取流水线日志。${failure.error}` : "无法读取此流水线的失败步骤，请查看流水线日志。";
+  // GitHub 用尝试号，GitLab 用失败 job ID。手动重跑也只对看到的这一次失败生效。
+  const retryKey = run.attempt ? undefined : details?.retryKey;
+  const sameAttempt = (item: DeliveryRecovery) => item.sha === query.sha && item.runId === run.id &&
+    item.attempt === run.attempt && (run.attempt !== undefined || item.retryKey === retryKey);
+  const manualAttempt = requestId ? history.findLast((item) => item.requestId === requestId) : undefined;
+  if (manualAttempt && !sameAttempt(manualAttempt) && (run.attempt || retryKey)) {
+    return { next: stage, state: { ...state, ...clearRetry }, delay: true };
+  }
+  if (!requestId && details?.kind === "code") return requestRepair(ctx, environment, query.sha, reason, state, run.id);
+  if ((!requestId && details?.kind !== "transient") || !forge.retryPipeline) return block(reason);
+  if (!run.attempt && !retryKey) return block(`无法确认流水线的失败尝试，请在托管平台重跑。\n${reason}`);
+  const retrySha = environment === "preview" ? ctx.state.previewSha ?? ctx.state.previewMerge : ctx.state.productionSha ?? ctx.state.productionMerge;
+  if ((requestId && retrySha && retrySha !== query.sha) || await ref(ctx.repoDir, query.branch) !== query.sha) {
     return block(`流水线对应的 ${query.branch} 提交已被替换。\n${reason}`);
   }
 
   const retries = history.filter((item) => item.environment === environment && item.sha === query.sha && item.action === "retry");
-  const scheduled = retries.at(-1);
-  if (scheduled?.runId === run.id && scheduled.attempt === run.attempt && scheduled.retryKey === failure.retryKey) {
+  const scheduled = requestId
+    ? manualAttempt ?? retries.findLast((item) => item.sentAt !== undefined && sameAttempt(item))
+    : retries.at(-1);
+  if (scheduled && sameAttempt(scheduled)) {
     if (scheduled.sentAt !== undefined) {
       return Date.now() - scheduled.sentAt < 60_000
         ? { next: stage, state, delay: true }
@@ -231,8 +250,8 @@ async function recoverPipeline(ctx: DeliveryContext, query: PipelineQuery, run: 
     const recovery = history.map((item) => item === scheduled ? { ...item, sentAt: Date.now() } : item);
     return { next: stage, state: { ...state, recovery }, delay: true };
   }
-  if (retries.length >= MAX_PIPELINE_RETRIES) return block(`自动重跑 ${MAX_PIPELINE_RETRIES} 次后流水线仍失败。\n${reason}`);
-  const attempt: DeliveryRecovery = { environment, sha: query.sha, runId: run.id, attempt: run.attempt, retryKey: failure.retryKey, action: "retry", reason };
+  if (!requestId && retries.filter((item) => !item.requestId).length >= MAX_PIPELINE_RETRIES) return block(`自动重跑 ${MAX_PIPELINE_RETRIES} 次后流水线仍失败。\n${reason}`);
+  const attempt: DeliveryRecovery = { environment, sha: query.sha, runId: run.id, attempt: run.attempt, retryKey, action: "retry", reason, ...(requestId ? { requestId } : {}) };
   return { next: stage, state: { ...state, recovery: [...history, attempt] }, delay: true };
 }
 

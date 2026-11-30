@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { claim, completePublish, ingestEvents, undeliveredInbox } from "./daemon-api.ts";
+import { claim, completePublish, ingestEvents, markTaskNeedsYou, undeliveredInbox } from "./daemon-api.ts";
 import { useDb } from "./db.ts";
 import { hello } from "./machines.ts";
 import { migrate } from "./migrations.ts";
@@ -95,4 +95,27 @@ test("发布进行时收下修改意见，交给发布结束后的开发轮次",
   assert.equal(next.task.sessionId, sid);
   assert.equal(next.task.round, 2);
   assert.equal((await undeliveredInbox(sid, 0, "work"))[0].body, "修一下上线脚本");
+});
+
+
+test("智能体可以报告当前轮的阻碍，原会话能收到下一条回复", { skip: !dbUrl }, async () => {
+  const { db, machine, task, sid } = await fixture();
+  try {
+    const work = (await claim(machine))!;
+    const idle = { seq: 0, at: Date.now(), kind: "status", payload: { state: "idle" } };
+    assert.equal((await ingestEvents(sid, work.leaseId, machine, [idle])).ok, true);
+    const blocker = (round: number, sessionId = sid) => markTaskNeedsYou(task.id, work.leaseId, machine, "需要补充预览账号", { round, sessionId });
+    assert.equal((await blocker(0)).ok, false);
+    assert.equal((await blocker(1, crypto.randomUUID())).ok, false);
+    assert.equal((await blocker(1)).ok, true);
+    assert.equal((await blocker(1)).ok, true);
+    assert.equal((await db.prepare("SELECT COUNT(*) AS count FROM notifications WHERE task_id=? AND kind='needs_you'").bind(task.id).first())?.count, 1);
+    assert.deepEqual(await db.prepare("SELECT stage,error FROM tasks WHERE id=?").bind(task.id).first(), {
+      stage: "needs_you", error: "需要补充预览账号",
+    });
+    await sendTaskReply(task.id, "账号已配置，继续验证");
+    assert.equal((await undeliveredInbox(sid, 0, "work"))[0].body, "账号已配置，继续验证");
+  } finally {
+    await db.close();
+  }
 });

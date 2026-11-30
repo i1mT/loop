@@ -3,8 +3,10 @@
 // - 发布：领取已批准的任务 → 同步主分支 → 确认仍是审核过的提交 → 以 SHA 执行发布命令 → 回传结果
 // 网关只通过 HTTP 交互（docs/contracts/daemon-protocol.md）；令牌只从环境变量读取，不写入仓库。
 import { advanceDelivery, type DeliveryStep } from "./delivery.ts";
+import { clearProgress, progressDirectory, progressInstruction } from "./delivery-tools/progress.ts";
+import { readProgress } from "./delivery-tools/result.ts";
 import { runEnvironmentTest } from "./delivery-tools/run-test.ts";
-import { DAEMON_CAPABILITIES, compareDaemonVersions, isDeliveryStage, seedInstruction, type DeliverySettings, type DeliveryState, type ReleaseTask, type SeedRef } from "@loop/core";
+import { DAEMON_CAPABILITIES, compareDaemonVersions, isDeliveryStage, seedInstruction, type DeliverySettings, type DeliveryState, type ReleaseTask, type SeedRef, type Stage } from "@loop/core";
 import { execFileSync } from "node:child_process";
 import { existsSync, readFileSync } from "node:fs";
 import { hostname } from "node:os";
@@ -114,6 +116,7 @@ interface ActiveSession {
   technicalPlan: boolean;
   delivery: boolean;
   round: number;
+  taskProgressDir: string;
 }
 
 interface Ctx {
@@ -177,6 +180,7 @@ type Claim = {
   task: {
     id: string;
     title: string;
+    stage?: Stage;
     body: string;
     repoPath: string | null;
     githubRepo: string | null;
@@ -253,6 +257,8 @@ export async function serve(opts: ServeOptions): Promise<(() => Promise<void>) |
           { daemonId: opts.daemonId, version: LOOPD_VERSION },
         )
         .catch(() => null);
+      // 交付可能已接过同一会话，旧工作租约的响应不能取消新一轮测试。
+      if (active.get(sid) !== a) continue;
       if (h?.status === 409) markLost(d, sid, a, log);
       // 人驳回或取消了任务：关闭 PR、清理 worktree、释放租约（发布中的任务由发布流程自己收尾）
       else if (
@@ -462,9 +468,9 @@ export async function serve(opts: ServeOptions): Promise<(() => Promise<void>) |
                   planRound: a.round,
                   analysisOnly: true,
                 });
-                d.reply(sid, `${item.body ?? ""}${TECHNICAL_PLAN_INSTRUCTION}`);
-              } else if (!(await deliver(d, sid, { ...item, kind: item.kind }, log))) continue;
-            } else if (!(await deliver(d, sid, { ...item, kind: item.kind }, log))) continue;
+                d.reply(sid, `${item.body ?? ""}${TECHNICAL_PLAN_INSTRUCTION}${progressInstruction(a.taskProgressDir)}`);
+              } else if (!(await deliver(d, sid, { ...item, kind: item.kind }, log, a.taskProgressDir))) continue;
+            } else if (!(await deliver(d, sid, { ...item, kind: item.kind }, log, a.taskProgressDir))) continue;
             if (item.kind === "message") {
               a.reportedHead = null;
               a.retryAt = 0;
@@ -491,6 +497,7 @@ export async function serve(opts: ServeOptions): Promise<(() => Promise<void>) |
           continue;
         const m = d.store.getMeta(sid);
         if (!m) continue;
+        if (m.state === "idle" && m.stopReason === "end_turn" && await handleTaskProgress(ctx, sid, a, m.cwd)) continue;
         if (
           a.technicalPlan &&
           ["idle", "needs_you"].includes(m.state) &&
@@ -766,6 +773,41 @@ async function forwardEvents(
   }
 }
 
+/** 工具只提交意图。等工作轮结束并回传会话状态后，才由网关推进任务。 */
+async function handleTaskProgress(ctx: Ctx, sid: string, a: ActiveSession, cwd: string): Promise<boolean> {
+  const report = readProgress(a.taskProgressDir);
+  if (!report) return false;
+  if (a.forwarded < ctx.d.store.lastSeq(sid)) return true;
+  if (report.action === "resume_production") {
+    const changes = await git(cwd, "status", "--porcelain");
+    const ahead = await git(cwd, "rev-list", "--count", `origin/${a.mainBranch}..HEAD`);
+    if (!a.delivery || changes.trim() || ahead.trim() !== "0") {
+      clearProgress(a.taskProgressDir);
+      ctx.d.store.append(sid, { kind: "check", payload: { name: "publish", ok: false,
+        output: "继续生产部署需要已合入的版本和干净的工作树。有代码改动时会走正常提交和发布。" } });
+      return false;
+    }
+  }
+  const result = await ctx.gw.call<{ error?: string }>("POST", `/api/daemon/tasks/${a.taskId}/progress`, {
+    daemonId: ctx.daemonId, leaseId: a.leaseId, sessionId: sid, round: a.round, ...report,
+  });
+  if (result.status === 200) {
+    clearProgress(a.taskProgressDir);
+    // 等新消息时不要补提交，或把阻塞轮次重新送去审核。
+    a.reportedHead = currentHead(cwd);
+    if (report.action === "resume_production") ctx.active.delete(sid);
+    return true;
+  }
+  if ([400, 401, 403, 404, 409].includes(result.status)) {
+    clearProgress(a.taskProgressDir);
+    ctx.d.store.append(sid, { kind: "check", payload: { name: "publish", ok: false,
+      output: result.data?.error ?? "Loop 未接受此推进请求，请查看任务当前阶段。" } });
+    return false;
+  }
+  a.retryAt = Date.now() + 20_000;
+  return true;
+}
+
 async function reportImplementation(
   ctx: Ctx,
   sid: string,
@@ -908,7 +950,7 @@ async function handleTechnicalPlan(
     attempt > 1
       ? "\n上一次执行被中断。请先检查当前工作树、提交和已完成操作，接着完成尚未完成的部分，避免重复执行外部操作。\n"
       : "";
-  ctx.d.reply(sid, continuationPrompt(plan) + recovery);
+  ctx.d.reply(sid, continuationPrompt(plan) + recovery + progressInstruction(a.taskProgressDir));
   return true;
 }
 
@@ -1031,6 +1073,7 @@ async function startOrReattach(ctx: Ctx, claim: Claim): Promise<void> {
     technicalPlan: !!t.technicalPlan?.required,
     delivery: !!t.delivery,
     round: t.round ?? 1,
+    taskProgressDir: progressDirectory(ctx.dataDir, claim.leaseId, t.round ?? 1),
   };
   // 本进程已经在管理这个会话（每轮领取都会把自己持有的任务再返回一次）：只更新租约，不重置回传进度
   const known = t.sessionId ? active.get(t.sessionId) : undefined;
@@ -1111,6 +1154,10 @@ async function startOrReattach(ctx: Ctx, claim: Claim): Promise<void> {
       }
     }
     if (round > 1) title = `${base.title}（第 ${round} 轮）`;
+    if (meta.taskProgressDir !== base.taskProgressDir) {
+      if (d.isLive(sid)) await d.cancel(sid, { local: true });
+      d.store.updateMeta(sid, { taskProgressDir: base.taskProgressDir });
+    }
     if (!d.isLive(sid))
       await d
         .resume(sid)
@@ -1121,7 +1168,7 @@ async function startOrReattach(ctx: Ctx, claim: Claim): Promise<void> {
       forwarded,
       inboxAccepted: new Set(),
       lost: false,
-      reportedHead: null,
+      reportedHead: t.stage === "needs_you" ? currentHead(meta.cwd) : null,
       repoDir: meta.repo,
       forge,
       ...base,
@@ -1150,6 +1197,7 @@ async function startOrReattach(ctx: Ctx, claim: Claim): Promise<void> {
     sid = await d.start({
       taskId: t.id,
       analysisOnly: !!t.technicalPlan?.required,
+      taskProgressDir: base.taskProgressDir,
       branchName: branchBase(t.id, t.title),
       repo: repoDir,
       agent: t.agent,
@@ -1160,7 +1208,7 @@ async function startOrReattach(ctx: Ctx, claim: Claim): Promise<void> {
           !!t.attributes?.planReview && !t.technicalPlan?.required,
           t.instructions,
           seed,
-        ) + (t.technicalPlan?.required ? TECHNICAL_PLAN_INSTRUCTION : ""),
+        ) + (t.technicalPlan?.required ? TECHNICAL_PLAN_INSTRUCTION : "") + progressInstruction(base.taskProgressDir),
       model: t.model,
       effort: t.effort,
       mainRef: `origin/${t.mainRef}`,
@@ -1203,6 +1251,9 @@ function startPublish(ctx: Ctx, claim: Claim): void {
   // 同一任务已经在发布：网关会把仍持有的租约再次返回，这里不重复执行
   if (isPublishing(ctx.publishing, t.id)) return;
   const work = t.sessionId ? ctx.active.get(t.sessionId) : undefined;
+  if (t.job === "delivery" && t.sessionId && work && work.leaseId !== claim.leaseId) {
+    ctx.active.delete(t.sessionId);
+  }
   const lease: PublishLease = {
     leaseId: claim.leaseId,
     taskId: t.id,
@@ -1270,7 +1321,13 @@ async function runDelivery(ctx: Ctx, claim: Claim, lease: PublishLease): Promise
       await forge.deleteRemoteBranch({ repoDir: meta.repo, branch: meta.branch });
     }
   } catch (error) {
-    step = { next: stage, state: {}, error: (error as Error).message.split("\n")[0] };
+    const message = (error as Error).message.split("\n")[0];
+    if (delivery.state.retryDeployment) {
+      step = { next: stage, state: { retryDeployment: null }, error: message };
+    } else {
+      ctx.log(`发布流程暂时失败，稍后重试：${message}`);
+      step = { next: stage, state: delivery.state, delay: true };
+    }
   }
   await lease.forwarding?.catch(() => undefined);
   await forwardPublishEvents(ctx, lease).catch(() => undefined);
@@ -1477,6 +1534,7 @@ async function deliver(
     optionId: string | null;
   },
   log: (m: string) => void,
+  taskProgressDir: string,
 ): Promise<boolean> {
   try {
     if (item.kind === "decision") {
@@ -1485,7 +1543,7 @@ async function deliver(
     } else {
       if (!d.isLive(sid)) await d.resume(sid);
       if (!d.canStartInboxTurn(sid)) return false;
-      d.reply(sid, item.body ?? "");
+      d.reply(sid, (item.body ?? "") + progressInstruction(taskProgressDir));
     }
     return true;
   } catch (e) {

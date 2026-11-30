@@ -13,16 +13,17 @@ import { Readable, Writable } from "node:stream";
 import * as acp from "@agentclientprotocol/sdk";
 import { Client as McpClient } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
-import { REPORT_TOOL, type TestReport } from "../delivery-tools/result.ts";
+import { PROGRESS_TOOL, REPORT_TOOL, type ProgressReport, type TestReport } from "../delivery-tools/result.ts";
 
 const cwds = new Map<string, string>();
 const cancelled = new Set<string>();
 const servers = new Map<string, acp.LoadSessionRequest["mcpServers"]>();
 
-async function reportTest(sessionId: string, input: TestReport): Promise<void> {
+async function reportToLoop(sessionId: string, input: TestReport | ProgressReport): Promise<void> {
+  const toolName = "action" in input ? PROGRESS_TOOL : REPORT_TOOL;
   const server = servers.get(sessionId)?.find((entry) => entry.name === "loop");
   if (!server || !("command" in server)) throw new Error("Loop 测试工具没有注入到原会话");
-  if (process.env.FAKE_TEST_CLI) {
+  if (process.env.FAKE_TEST_CLI && "verdict" in input) {
     execFileSync(server.command, [...server.args, "submit", input.verdict, input.summary]);
     return;
   }
@@ -31,8 +32,8 @@ async function reportTest(sessionId: string, input: TestReport): Promise<void> {
   try {
     await mcp.connect(transport);
     const { tools } = await mcp.listTools();
-    if (!tools.some((tool) => tool.name === REPORT_TOOL)) throw new Error("找不到结果工具");
-    const result = await mcp.callTool({ name: REPORT_TOOL, arguments: { ...input } });
+    if (!tools.some((tool) => tool.name === toolName)) throw new Error("找不到结果工具");
+    const result = await mcp.callTool({ name: toolName, arguments: { ...input } });
     if (result.isError) throw new Error(JSON.stringify(result.content));
   } finally {
     await mcp.close();
@@ -58,6 +59,14 @@ async function ask(client: Client, sessionId: string, toolCall: Record<string, u
 async function runPrompt(sessionId: string, text: string, client: Client): Promise<{ stopReason: acp.StopReason }> {
   const cwd = cwds.get(sessionId) ?? process.cwd();
 
+  if (text.includes("fixture-progress:")) {
+    const action = text.includes("fixture-progress:blocked") ? "blocked" : "resume_production";
+    if (text.includes("fixture-progress:dirty")) writeFileSync(join(cwd, "progress-fixture.txt"), "待发布的改动\n");
+    await reportToLoop(sessionId, { action, summary: "独立测试任务的说明" });
+    await say(client, sessionId, "已提交任务推进请求。");
+    return { stopReason: "end_turn" };
+  }
+
   if (process.env.FAKE_DELIVERY === "1") {
     if (text.includes("本轮要求：先形成技术方案")) {
       const plan = ["背景", "目标", "技术实现", "改动点", "验证方式", "风险与回滚"]
@@ -77,19 +86,19 @@ async function runPrompt(sessionId: string, text: string, client: Client): Promi
     }
     if (text.includes("环境流水线已成功") && text.includes("fixture password")) {
       if (process.env.FAKE_PRODUCTION_REPAIR && text.startsWith("生产") && !existsSync(join(cwd, "production-fix.txt"))) {
-        await reportTest(sessionId, { verdict: "failed", summary: "生产回归发现功能异常。" });
+        await reportToLoop(sessionId, { verdict: "failed", summary: "生产回归发现功能异常。" });
         await say(client, sessionId, "已经通过工具提交生产回归结果。");
         return { stopReason: "end_turn" };
       }
       if (!process.env.FAKE_TEST_TEXT_ONLY && !process.env.FAKE_PREVIEW_FAILURE) {
-        await reportTest(sessionId, { verdict: "passed", summary: "已执行环境测试。" });
+        await reportToLoop(sessionId, { verdict: "passed", summary: "已执行环境测试。" });
       }
       await say(client, sessionId, "环境测试完成。\n测试结果:通过");
       return { stopReason: "end_turn" };
     }
     if (text.includes("请提交刚完成的测试结论")) {
       if (process.env.FAKE_PREVIEW_FAILURE) {
-        await reportTest(sessionId, { verdict: "failed", summary: "预览字号仍不正确。" });
+        await reportToLoop(sessionId, { verdict: "failed", summary: "预览字号仍不正确。" });
       }
       await say(client, sessionId, "测试结果:通过");
       return { stopReason: "end_turn" };
@@ -189,6 +198,7 @@ const app = acp
   .onRequest("session/new", async ({ params }) => {
     const sessionId = randomUUID();
     cwds.set(sessionId, params.cwd);
+    servers.set(sessionId, params.mcpServers);
     return { sessionId };
   })
   .onRequest("session/set_mode", async () => ({}))

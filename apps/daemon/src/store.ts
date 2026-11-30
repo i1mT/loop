@@ -40,6 +40,7 @@ export interface SessionMeta {
   /** 技术方案分析对应的任务轮次；用于阻止恢复时误用上一轮报告。 */
   planRound?: number;
   analysisOnly?: boolean;
+  taskProgressDir?: string;
   planResultHash?: string;
   planResultPending?: {
     round: number;

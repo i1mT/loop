@@ -31,8 +31,8 @@ const EDGES: Record<Stage, readonly Stage[]> = {
   batched: ["queued", "cancelled"],
   held: ["queued", "cancelled"],
   queued: ["running", "failed", "cancelled"],
-  running: ["needs_you", "plan_reviewing", "reviewing", "preview_deploy", "failed", "cancelled"],
-  needs_you: ["running", "plan_reviewing", "cancelled", "failed"],
+  running: ["needs_you", "plan_reviewing", "reviewing", "preview_deploy", "production_deploy", "failed", "cancelled"],
+  needs_you: ["running", "plan_reviewing", "production_deploy", "cancelled", "failed"],
   plan_reviewing: ["plan_approved", "rejected", "cancelled"],
   plan_approved: ["running", "cancelled"],
   reviewing: ["approved", "rejected", "running", "cancelled"], // 驳回后可回到 running 继续改

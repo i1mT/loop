@@ -3,6 +3,8 @@ import { ArrowUpRight, CircleAlert } from "lucide-react";
 import { useState } from "react";
 import Link from "next/link";
 import { isDeliveryStage, type DeliveryState, type DeploymentRun, type ReleaseRequest } from "@loop/core";
+import { DeliveryRetry } from "@/components/task/delivery-retry.tsx";
+import type { DeliveryRetry as RetryAction } from "@/lib/delivery.ts";
 import { Button, LinkButton } from "@/components/ui/button.tsx";
 import { Dialog } from "@/components/ui/dialog.tsx";
 import { Card } from "@/components/ui/page-header.tsx";
@@ -22,24 +24,23 @@ export function PipelineRun({ label, run, sha }: { label: string; run?: Deployme
 }
 
 const VERIFY_LABEL = { passed: "预览通过", pending: "待验证", repairing: "修复中", failed: "验证失败" } as const;
-const RECOVERY_LABEL = { retry: "重跑流水线", repair: "交给原会话修复", blocked: "需要处理" } as const;
 
 type PreviousProduction = { round: number; sha: string; result: string | null; run: DeliveryState["productionRun"]; recovery: DeliveryState["recovery"] };
 
-export function DeliveryCard({ task, state, previousProduction, reload }: { task: TaskItem; state: DeliveryState; previousProduction?: PreviousProduction | null; reload: () => void }) {
+export function DeliveryCard({ task, state, previousProduction, retry, reload }: { task: TaskItem; state: DeliveryState; previousProduction?: PreviousProduction | null; retry?: RetryAction | null; reload: () => void }) {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [reviewing, setReviewing] = useState<ReleaseRequest | null>(null);
   const recovering = task.stage === "running" && (!!state.recovery?.length || !!previousProduction);
-  if (!isDeliveryStage(task.stage) && task.stage !== "published" && !recovering) return null;
+  if (!isDeliveryStage(task.stage) && task.stage !== "published" && !recovering && !retry) return null;
   const release = state.release;
   const preview = state.previewResult;
   const production = state.productionResult;
-  async function act(action: "retry" | "merge", batch?: ReleaseRequest) {
+  async function merge(batch: ReleaseRequest) {
     setBusy(true);
     setError(null);
     try {
-      await apiPost(`/api/tasks/${task.id}/delivery`, { action, head: batch?.head, number: batch?.number, tasks: batch?.tasks });
+      await apiPost(`/api/tasks/${task.id}/delivery`, { action: "merge", head: batch.head, number: batch.number, tasks: batch.tasks });
       setReviewing(null);
       reload();
     } catch (err) {
@@ -69,8 +70,8 @@ export function DeliveryCard({ task, state, previousProduction, reload }: { task
       <p className="line-clamp-2 [overflow-wrap:anywhere]">{task.error}</p>
     </div>}
     {!reviewing && error && <InlineError>{error}</InlineError>}
+    {retry && <DeliveryRetry taskId={task.id} retry={retry} reload={reload} />}
     <div className="flex flex-wrap gap-2">
-      {task.error && isDeliveryStage(task.stage) && <Button size="sm" loading={busy} onClick={() => void act("retry")}>重试当前步骤</Button>}
       <LinkButton href={`/tasks/${task.id}/delivery`} size="sm" variant="ghost">查看交付报告 <ArrowUpRight className="size-3.5" aria-hidden /></LinkButton>
     </div>
     <Dialog open={!!reviewing} onOpenChange={(open) => { if (!open && !busy) setReviewing(null); }} title="确认生产发布" description="合并 dev 到 main 会发布此提交包含的所有改动。">
@@ -88,7 +89,7 @@ export function DeliveryCard({ task, state, previousProduction, reload }: { task
         </ul>
         {reviewStale && <InlineError>待合并提交或验证状态已变化，请重新打开确认。</InlineError>}
         {error && <InlineError>{error}</InlineError>}
-        <div className="flex justify-end gap-2"><Button disabled={busy} onClick={() => setReviewing(null)}>取消</Button><Button variant="primary" loading={busy} disabled={reviewStale} onClick={() => void act("merge", reviewing)}>合并到 main</Button></div>
+        <div className="flex justify-end gap-2"><Button disabled={busy} onClick={() => setReviewing(null)}>取消</Button><Button variant="primary" loading={busy} disabled={reviewStale} onClick={() => void merge(reviewing)}>合并到 main</Button></div>
       </div>}
     </Dialog>
   </Card>;

@@ -209,7 +209,7 @@ function TaskWorkspace({ id, children }: { id: string; children: ReactNode }) {
 
         <aside className="task-workspace-rail grid min-w-0 content-start gap-4" aria-label="任务状态与执行详情">
           <div className="task-workspace-summary min-w-0 empty:hidden">
-            {data.delivery && <DeliveryCard task={task} state={data.delivery.state} previousProduction={data.delivery.previousProduction} reload={reload} />}
+            {data.delivery && <DeliveryCard task={task} state={data.delivery.state} previousProduction={data.delivery.previousProduction} retry={path === base ? null : data.delivery.retry} reload={reload} />}
             {(!data.delivery || (!isDeliveryStage(task.stage) && task.stage !== "published")) && <ReviewCard task={task} progress={progress} checks={checks} reload={reload} />}
           </div>
           <section className="task-workspace-details min-w-0 border-t border-line px-1 pb-2 pt-4" aria-labelledby="execution-details">

@@ -8,14 +8,14 @@ import type { EnvironmentTestResult } from "../delivery.ts";
 import { runPublishInSession } from "../publish-agent.ts";
 import { REPORT_TOOL, readReport } from "./result.ts";
 
-const script = fileURLToPath(new URL(import.meta.url.endsWith(".ts") ? "./report-tool.ts" : "./report-tool.js", import.meta.url));
+const reportScript = fileURLToPath(new URL(import.meta.url.endsWith(".ts") ? "./report-tool.ts" : "./report-tool.js", import.meta.url));
 const shellQuote = (arg: string) => `'${arg.replaceAll("'", "'\\''")}'`;
 
 export async function runEnvironmentTest(
   d: LoopDaemon, sid: string, prompt: string, timeoutMs: number, active: () => boolean,
 ): Promise<EnvironmentTestResult> {
   const dir = mkdtempSync(join(tmpdir(), "loop-test-result-"));
-  const args = [script, dir];
+  const args = [reportScript, dir];
   const submit = [process.execPath, ...args, "submit"].map(shellQuote).join(" ");
   const mcpServers: SessionMcpServers = [{ name: "loop", command: process.execPath, args, env: [] }];
   const how = `调用 Loop 的 ${REPORT_TOOL} 工具，传入 verdict（passed、failed 或 blocked）和 summary（测试摘要）。若工具不可见，用终端执行 ${submit} VERDICT '测试摘要'，把 VERDICT 替换为对应的英文值。`;

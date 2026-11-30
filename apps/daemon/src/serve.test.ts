@@ -297,3 +297,70 @@ for (const scenario of ["production", "preview-failed", "text-only", "cli"] as c
     }
   });
 }
+
+for (const scenario of ["blocked", "resume", "dirty"] as const) {
+  test(`工作会话通过 MCP 报告进度：${scenario}`, async () => {
+    const forge = new FakeForge();
+    const dataDir = tempDir("loopd-progress-");
+    const repo = await forge.ensureCheckout({ githubRepo: "example/demo", dataDir });
+    const controller = new AbortController();
+    const specs = { fake: FAKE_SPEC };
+    const daemon = new LoopDaemon({ dataDir, specs });
+    const sid = scenario === "blocked" ? null : await daemon.start({ taskId: "progress", repo, agent: "fake", prompt: "原会话", mainRef: "origin/main" });
+    if (sid) await daemon.waitFor(sid);
+    await daemon.close();
+    let claimed = false;
+    let delivered = false;
+    let headReported = false;
+    let reported: unknown;
+    const server = createServer(async (req, res) => {
+      const chunks: Buffer[] = [];
+      for await (const part of req) chunks.push(Buffer.from(part));
+      let payload: unknown = { ok: true };
+      if (req.url === "/api/daemon/claim") {
+        payload = { claim: claimed ? null : { leaseId: "work-lease", task: {
+          id: "progress", title: scenario === "blocked" ? "fixture-progress:blocked" : "继续部署",
+          body: "示例", agent: "fake", githubRepo: "example/demo", repoPath: repo, mainRef: "main",
+          sessionId: sid, job: "work", round: sid ? 2 : 1,
+          ...(sid ? { delivery: { stage: "running", state: {}, settings: null } } : {}),
+        } } };
+        claimed = true;
+      } else if (req.url?.includes("/inbox?")) {
+        payload = { items: sid && !delivered ? [{ id: 1, kind: "message", body: `fixture-progress:${scenario}` }] : [] };
+      } else if (req.url?.endsWith("/ack")) {
+        delivered = true;
+      } else if (req.url?.endsWith("/progress")) {
+        reported = JSON.parse(Buffer.concat(chunks).toString());
+        controller.abort();
+      } else if (req.url?.endsWith("/head")) {
+        headReported = true;
+        controller.abort();
+      } else if (req.url?.endsWith("/needs-you")) {
+        controller.abort();
+      }
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify(payload));
+    });
+    server.listen(0, "127.0.0.1");
+    await once(server, "listening");
+    const timer = setTimeout(() => controller.abort(), 12_000);
+    try {
+      const { port } = server.address() as { port: number };
+      await serve({ gateway: `http://127.0.0.1:${port}`, token: "fixture", daemonId: "fixture", dataDir, specs, forge, tickMs: 10, signal: controller.signal, log: () => {} });
+      if (scenario === "dirty") {
+        assert.equal(reported, undefined);
+        assert.equal(headReported, true);
+      } else {
+        const action = scenario === "blocked" ? "blocked" : "resume_production";
+        assert.deepEqual(reported, {
+          daemonId: "fixture", leaseId: "work-lease", sessionId: sid ?? daemon.store.listMetas()[0].id,
+          round: sid ? 2 : 1, action, summary: "独立测试任务的说明",
+        });
+      }
+    } finally {
+      clearTimeout(timer);
+      server.close();
+      await once(server, "close");
+    }
+  });
+}

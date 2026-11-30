@@ -1,7 +1,7 @@
 import { requestUserId } from "@/lib/machine-access/request.ts";
 import { fail, json, requireRole } from "@/lib/http.ts";
 import { taskDaemonUpdate } from "@/lib/daemon-compatibility.ts";
-import { getDelivery, previousProductionRecovery } from "@/lib/delivery.ts";
+import { getDelivery, getDeliveryRetry, previousProductionRecovery } from "@/lib/delivery.ts";
 import { getDb } from "@/lib/db.ts";
 import { pendingConversation } from "@/lib/task-conversation.ts";
 import { getProject, getTask } from "@/lib/tasks.ts";
@@ -33,6 +33,7 @@ export async function GET(req: Request, { params }: { params: Promise<{ id: stri
   const leaseActive = !!lease;
   const delivery = deliveryRound ? {
     state: deliveryRound.state,
+    retry: task.error ? await getDeliveryRetry(db, id) : null,
     planPhase: plan?.phase ?? (task.round > 1 && deliveryRound.state.repairCount ? "implementing" : null),
     previousProduction: task.round > 1 ? await previousProductionRecovery(db, id, task.round) : null,
   } : null;

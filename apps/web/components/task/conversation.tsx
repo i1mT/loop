@@ -4,6 +4,8 @@ import { ArrowDown, Brain, Check, ChevronRight, CircleAlert, Clock3, LoaderCircl
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import Markdown from "react-markdown";
 import remarkGfm from "remark-gfm";
+import { DeliveryRetry } from "@/components/task/delivery-retry.tsx";
+import type { DeliveryRetry as RetryAction } from "@/lib/delivery.ts";
 import { AgentName } from "@/components/agent/agent-icon.tsx";
 import { Button } from "@/components/ui/button.tsx";
 import { Textarea } from "@/components/ui/field.tsx";
@@ -175,7 +177,7 @@ function Items({ items, agent, onAnswer, busy, answering, live }: { items: Item[
   return <>{out}</>;
 }
 
-export function Conversation({ task, events, pending, activity, reload, hasMore, loadingOlder, loadOlder }: { task: TaskItem; events: Ev[]; pending: Pending[]; activity: TaskProgress["activity"]; reload: () => void; hasMore: boolean; loadingOlder: boolean; loadOlder: () => void }) {
+export function Conversation({ task, events, pending, deliveryRetry, activity, reload, hasMore, loadingOlder, loadOlder }: { task: TaskItem; events: Ev[]; pending: Pending[]; deliveryRetry?: RetryAction | null; activity: TaskProgress["activity"]; reload: () => void; hasMore: boolean; loadingOlder: boolean; loadOlder: () => void }) {
   const taskId = task.id;
   const newRound = startsNewRound(task.stage, !!task.merge_sha);
   const sendingAfterPublish = task.stage === "publishing";
@@ -348,6 +350,7 @@ export function Conversation({ task, events, pending, activity, reload, hasMore,
             {activity.spinning ? <LoaderCircle className="size-3.5 shrink-0 text-signal motion-safe:animate-spin" aria-hidden /> : <Clock3 className="size-3.5 shrink-0 text-ink-3" aria-hidden />}
             {activity.label}
           </div>}
+          {deliveryRetry && <div className="mb-2"><DeliveryRetry taskId={taskId} retry={deliveryRetry} reload={reload} /></div>}
           <form className="rounded-xl border border-line-strong bg-card transition-colors focus-within:border-ink-3 focus-within:ring-1 focus-within:ring-ink-3/20" onSubmit={(e) => { e.preventDefault(); void send(); }}>
             <Textarea
               unstyled

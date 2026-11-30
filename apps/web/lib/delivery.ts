@@ -1,5 +1,5 @@
 import { canTransition, isDeliveryStage, type DeliveryStage, type DeliveryState, type ReleaseTask, type Stage } from "@loop/core";
-import { getDb, now } from "./db.ts";
+import { getDb, newId, now } from "./db.ts";
 import type { Db, Statement } from "./pg.ts";
 import { notificationContext } from "./feishu/jobs/context.ts";
 
@@ -111,7 +111,70 @@ export async function previousProductionRecovery(db: Db, taskId: string, round: 
     .bind(taskId, round).first<{ round: number; sha: string; result: string | null; run: DeliveryState["productionRun"]; recovery: DeliveryState["recovery"] }>();
 }
 
-export async function deliveryAction(taskId: string, action: "merge" | "retry", head?: string, number?: number, tasks?: ReleaseTask[]) {
+export type DeliveryRetry = { action: "retry"; round: number } | { action: "resume-production"; round: number; sha: string };
+
+// 只有生产故障开的修复轮次还没有代码时，才可以接回上一轮已合入的版本。
+const productionResume = `
+  JOIN task_delivery previous ON previous.task_id=t.id AND previous.round=t.round-1 AND previous.repo=d.repo
+  WHERE t.id=? AND t.head_sha IS NULL AND t.pr_number IS NULL AND t.merge_sha IS NULL
+    AND d.state->>'repairCount' IS NOT NULL AND d.state->>'productionMerge' IS NULL
+    AND previous.state->>'productionMerge' IS NOT NULL
+    AND previous.state->'recovery' @> '[{"environment":"production","action":"repair"}]'::jsonb
+    AND (SELECT s.state FROM sessions s WHERE s.task_id=t.id ORDER BY s.created_at DESC LIMIT 1)='idle'
+    AND NOT EXISTS (SELECT 1 FROM inbox i WHERE i.delivered_at IS NULL AND
+      (i.task_id=t.id OR i.session_id IN (SELECT s.id FROM sessions s WHERE s.task_id=t.id)))`;
+
+export async function getDeliveryRetry(db: Db, taskId: string): Promise<DeliveryRetry | null> {
+  const row = await db.prepare(`SELECT t.stage,t.round FROM tasks t JOIN task_delivery d ON d.task_id=t.id AND d.round=t.round
+    WHERE t.id=? AND t.error IS NOT NULL`).bind(taskId).first<{ stage: Stage; round: number }>();
+  if (!row) return null;
+  if (isDeliveryStage(row.stage)) return { action: "retry", round: row.round };
+  if (row.stage !== "needs_you") return null;
+  const source = await db.prepare(`SELECT t.round,previous.state->>'productionMerge' AS sha
+    FROM tasks t JOIN task_delivery d ON d.task_id=t.id AND d.round=t.round ${productionResume} AND t.stage='needs_you' AND t.error IS NOT NULL`)
+    .bind(taskId).first<{ round: number; sha: string }>();
+  return source && { action: "resume-production", ...source };
+}
+
+type AgentDeliveryRequest = { daemonId: string; leaseId: string; sessionId: string; summary: string };
+
+export async function resumeProductionDelivery(taskId: string, round: number, source: string | AgentDeliveryRequest) {
+  const db = await getDb();
+  const at = now();
+  const fromAgent = typeof source !== "string";
+  const guard = fromAgent ? `AND t.stage IN ('running','needs_you') AND t.machine_id=?
+    AND ?=(SELECT id FROM sessions WHERE task_id=t.id ORDER BY created_at DESC LIMIT 1)
+    AND EXISTS (SELECT 1 FROM leases l WHERE l.task_id=t.id AND l.id=? AND l.daemon_id=t.machine_id
+      AND l.released=0 AND l.expires_at>? FOR UPDATE OF l)`
+    : `AND t.stage='needs_you' AND t.error IS NOT NULL AND previous.state->>'productionMerge'=?`;
+  const params = fromAgent ? [source.daemonId, source.sessionId, source.leaseId, at] : [source];
+  const detail = fromAgent ? `智能体已请求继续生产部署。${source.summary}` : "已安排继续生产部署，部署成功后会在原会话执行生产回归。";
+  const statement = db.prepare(`WITH target AS (
+    SELECT t.id,t.round,previous.state AS checkpoint FROM tasks t JOIN task_delivery d ON d.task_id=t.id AND d.round=t.round
+    ${productionResume} AND t.round=? ${guard} FOR UPDATE OF d
+  ), saved AS (
+    UPDATE task_delivery d SET next_at=0,state=d.state || jsonb_build_object(
+      'productionMerge',x.checkpoint->'productionMerge','productionSha',x.checkpoint->'productionSha','productionRun',x.checkpoint->'productionRun',
+      'release',x.checkpoint->'release','productionApproval',x.checkpoint->'productionApproval','retryDeployment',?::text)
+    FROM target x WHERE d.task_id=x.id AND d.round=x.round
+  ), released AS (
+    UPDATE leases SET released=1 WHERE task_id IN (SELECT id FROM target) AND released=0
+  ), activity AS (
+    INSERT INTO notifications(task_id,kind,body,created_at)
+    SELECT id,'delivery_resume',?,? FROM target
+  ) UPDATE tasks t SET stage='production_deploy',error=NULL,merge_sha=x.checkpoint->>'productionMerge',updated_at=?
+    FROM target x WHERE t.id=x.id`).bind(taskId, round, ...params, newId(), detail, at, at);
+  const result = await db.batchReturning([
+    projectLock(db, taskId),
+    // 等会话发消息或回传提交的事务结束后，再读取修复轮次与收件箱。
+    db.prepare(`SELECT id FROM tasks WHERE id=? FOR UPDATE`).bind(taskId),
+    notificationContext(db, taskId, detail),
+    statement,
+  ]);
+  return result[3].rowCount === 1;
+}
+
+export async function deliveryAction(taskId: string, action: "merge" | "retry", head?: string, number?: number, tasks?: ReleaseTask[], round?: number) {
   const db = await getDb();
   if (action === "merge") {
     if (!head || !/^[a-f0-9]{40,64}$/.test(head) || !Number.isSafeInteger(number) || number! < 1) return false;
@@ -135,8 +198,15 @@ export async function deliveryAction(taskId: string, action: "merge" | "retry", 
   }
   const result = await db.prepare(`WITH ready AS (
     UPDATE tasks SET error=NULL,updated_at=? WHERE id=? AND error IS NOT NULL
-    AND stage IN ('preview_deploy','preview_test','production_review','production_deploy','production_test') RETURNING id,round
-  ) UPDATE task_delivery d SET next_at=0 FROM ready WHERE d.task_id=ready.id AND d.round=ready.round`)
-    .bind(now(), taskId).run();
+    AND (?::integer IS NULL OR round=?)
+    AND stage IN ('preview_deploy','preview_test','production_review','production_deploy','production_test')
+    AND EXISTS (SELECT 1 FROM task_delivery d WHERE d.task_id=tasks.id AND d.round=tasks.round)
+    RETURNING id,round,stage
+  ) UPDATE task_delivery d SET next_at=0,
+    state=CASE WHEN (ready.stage='preview_deploy' AND d.state->>'previewMerge' IS NOT NULL)
+      OR (ready.stage='production_deploy' AND d.state->>'productionMerge' IS NOT NULL)
+      THEN d.state || jsonb_build_object('retryDeployment',?::text) ELSE d.state END
+    FROM ready WHERE d.task_id=ready.id AND d.round=ready.round`)
+    .bind(now(), taskId, round ?? null, round ?? null, newId()).run();
   return result.meta.changes === 1;
 }

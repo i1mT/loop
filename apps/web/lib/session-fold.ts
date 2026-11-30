@@ -1,4 +1,5 @@
 import type { DaemonCapability, DeliveryState } from "@loop/core";
+import type { DeliveryRetry } from "./delivery.ts";
 // 会话事件的纯折叠逻辑（无 React 依赖，便于单元测试）
 
 export interface Ev {
@@ -18,7 +19,7 @@ export interface Pending {
 
 export interface SessionResponse {
   daemonUpdate?: { machineId: string; machineName: string; version: string | null; missing: DaemonCapability[] } | null;
-  delivery?: { state: DeliveryState; planPhase: string | null; previousProduction?: Awaited<ReturnType<typeof import("./delivery.ts").previousProductionRecovery>> } | null;
+  delivery?: { state: DeliveryState; retry?: DeliveryRetry | null; planPhase: string | null; previousProduction?: Awaited<ReturnType<typeof import("./delivery.ts").previousProductionRecovery>> } | null;
   ok: boolean;
   task: import("./types.ts").TaskItem;
   project: Pick<import("./types.ts").ProjectItem, "id" | "name" | "github_repo"> | null;
