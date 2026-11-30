@@ -8,7 +8,7 @@ import { git, makeRepo, tempDir } from "./testing/fixtures.ts";
 test("为任务创建分支与 worktree，基线是主分支当前提交", async () => {
   const repo = makeRepo();
   const wt = await createWorktree({ repo, dataDir: tempDir("loopd-wt-"), taskId: "t1", mainRef: "main" });
-  assert.equal(wt.branch, "loop/t1");
+  assert.equal(wt.branch, "feat/t1");
   assert.ok(existsSync(join(wt.path, "a.txt")));
   assert.equal(git(repo, "rev-parse", "main").trim(), wt.base);
 });
@@ -114,7 +114,11 @@ test("发布后继续迭代：工作树对齐最新主分支，新基线之上�
   git(wt.path, "commit", "-q", "-m", "round 1");
   git(wt.path, "push", "-q", "origin", "HEAD:main");
   git(repo, "fetch", "-q", "origin");
-  const base = await startNewRound(wt.path, "main");
+  git(wt.path, "branch", "-m", "loop/i1");
+  const previous = git(wt.path, "rev-parse", "loop/i1").trim();
+  const base = await startNewRound(wt.path, "main", "feat/i1-r2");
+  assert.equal(git(wt.path, "branch", "--show-current").trim(), "feat/i1-r2");
+  assert.equal(git(wt.path, "rev-parse", "loop/i1").trim(), previous);
   assert.equal(git(wt.path, "rev-parse", "origin/main").trim(), base);
   assert.equal(git(wt.path, "rev-parse", "HEAD").trim(), base);
   assert.ok(existsSync(join(wt.path, "round1.txt")), "上一轮已合并的内容在新基线里");

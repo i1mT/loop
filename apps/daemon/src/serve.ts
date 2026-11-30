@@ -10,7 +10,7 @@ import { DAEMON_CAPABILITIES, compareDaemonVersions, isDeliveryStage, seedInstru
 import { execFileSync } from "node:child_process";
 import { existsSync, readFileSync } from "node:fs";
 import { hostname } from "node:os";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import {
   TECHNICAL_PLAN_INSTRUCTION,
   continuationPrompt,
@@ -23,7 +23,7 @@ import {
   type ProjectCommands,
 } from "./project-commands.ts";
 import { runShell } from "./shell.ts";
-import { fetchSeedCommit, git, restoreWorktree, startNewRound, type Worktree } from "./worktree.ts";
+import { fetchSeedCommit, git, restoreWorktree, startNewRound, taskBranch, type Worktree } from "./worktree.ts";
 import { discoverAgents, listClaudeSessions } from "./discovery.ts";
 import { checkProjectSetup, type SetupJob } from "./setup-check.ts";
 import { probeAgentOptions, type AgentOptions } from "./agent-options.ts";
@@ -1148,9 +1148,8 @@ async function startOrReattach(ctx: Ctx, claim: Claim): Promise<void> {
     if (round > (meta.round ?? 1)) {
       try {
         await forge.fetch(meta.repo);
-        const head = await startNewRound(meta.cwd, t.mainRef);
-        const branch = t.delivery ? `loop/${branchBase(t.id, t.title)}-r${round}` : meta.branch;
-        if (branch !== meta.branch) await git(meta.cwd, "switch", "-C", branch);
+        const branch = taskBranch(`${basename(meta.cwd)}-r${round}`);
+        const head = await startNewRound(meta.cwd, t.mainRef, branch);
         d.store.updateMeta(sid, { base: head, branch, round, handoffReminderSent: undefined, planResultPending: undefined });
         meta.base = head;
         meta.branch = branch;

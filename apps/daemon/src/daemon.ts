@@ -60,7 +60,7 @@ export interface DaemonOptions {
 
 export interface StartInput {
   taskId: string;
-  /** 分支与目录名的基础（分支为 loop/<branchName>），默认任务 ID */
+  /** 分支与目录名的基础（分支为 feat/<branchName>），默认任务 ID */
   branchName?: string;
   repo: string;
   agent: string;

@@ -32,9 +32,9 @@ test("分支名：ID 前 8 位加标题 slug；没有可用字符时只用 ID", 
   assert.equal(branchBase("abcdef12-3456", "修复按钮颜色"), "abcdef12");
 });
 
-test("worktree 基于 origin/main，分支为 loop/<名字>，主检出目录不被改动", async () => {
+test("worktree 基于 origin/main，分支为 feat/<名字>，主检出目录不被改动", async () => {
   const { wt, repoDir } = await setup();
-  assert.equal(wt.branch, "loop/11111111-fix-the-title");
+  assert.equal(wt.branch, "feat/11111111-fix-the-title");
   assert.equal(wt.base, rev(repoDir, "origin/main"));
   assert.equal(git(repoDir, "status", "--porcelain").trim(), "", "主检出目录必须保持干净");
   assert.equal(git(repoDir, "branch", "--show-current").trim(), "main");
@@ -53,7 +53,7 @@ test("没有提交时不推送、不建 PR（例如方案轮）", async () => {
   const { forge, ctx } = await setup();
   assert.equal(await publishBranch(ctx()), null);
   assert.equal(forge.prs.length, 0);
-  assert.equal(forge.remoteHead("loop/11111111-fix-the-title"), null);
+  assert.equal(forge.remoteHead("feat/11111111-fix-the-title"), null);
 });
 
 test("有提交：推送分支并创建 PR；续改再推送时是强推，且不会重复建 PR", async () => {

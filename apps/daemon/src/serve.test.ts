@@ -359,6 +359,7 @@ for (const scenario of ["blocked", "resume", "dirty", "complete", "text-only"] a
         assert.equal(reported, undefined);
         assert.deepEqual(completion, { round: 2, summary: "独立测试任务的说明" });
         assert.equal(forge.prs.length, 1);
+        assert.match(daemon.store.getMeta(sid!)!.branch, /^feat\/.*-r2$/);
       } else if (scenario === "dirty" || scenario === "text-only") {
         assert.equal(completion, undefined);
         assert.equal(forge.prs.length, 0);

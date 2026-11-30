@@ -19,15 +19,19 @@ export interface Worktree {
   base: string;
 }
 
+export function taskBranch(name: string): string {
+  return `feat/${name}`;
+}
+
 /** 同一任务可能重试（前一次失败留下了分支与目录）：分支与目录名加后缀，保证唯一 */
-export async function createWorktree(opts: { repo: string; dataDir: string; taskId: string; mainRef: string; /** 分支与目录名的基础（默认任务 ID）；分支为 loop/<name> */ name?: string; /** 从这次提交开始，基线仍是主分支 */ startSha?: string }): Promise<Worktree> {
+export async function createWorktree(opts: { repo: string; dataDir: string; taskId: string; mainRef: string; /** 分支与目录名的基础（默认任务 ID）；分支为 feat/<name> */ name?: string; /** 从这次提交开始，基线仍是主分支 */ startSha?: string }): Promise<Worktree> {
   if (!existsSync(opts.repo)) throw new Error(`仓库不存在：${opts.repo}`);
   const root = join(opts.dataDir, "worktrees");
   mkdirSync(root, { recursive: true });
   const baseName = opts.name ?? opts.taskId;
   let name = baseName;
   for (let n = 1; ; n++) {
-    const branch = `loop/${name}`;
+    const branch = taskBranch(name);
     const path = join(root, name);
     const taken =
       (await git(opts.repo, "rev-parse", "--verify", "--quiet", `refs/heads/${branch}`).then(
@@ -133,7 +137,12 @@ export async function restoreWorktree(opts: { repo: string; wt: Worktree; prNumb
  * 发布后继续迭代：上一轮的 PR 已经合并进主分支，工作树对齐到最新的 origin/<主分支>（需要先 fetch），
  * 返回新的基线提交（这一轮的 diff 以它为准）。工作区有未提交的改动会被丢弃——上一轮已发布完，不应该有。
  */
-export async function startNewRound(wtPath: string, mainBranch: string): Promise<string> {
-  await git(wtPath, "reset", "--hard", `origin/${mainBranch}`);
+export async function startNewRound(wtPath: string, mainBranch: string, branch?: string): Promise<string> {
+  const target = `origin/${mainBranch}`;
+  if (branch && (await git(wtPath, "branch", "--show-current")).trim() !== branch) {
+    await git(wtPath, "switch", "-c", branch, target);
+  } else {
+    await git(wtPath, "reset", "--hard", target);
+  }
   return (await git(wtPath, "rev-parse", "HEAD")).trim();
 }
