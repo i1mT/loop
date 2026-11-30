@@ -13,8 +13,8 @@ export function taskPlanInitialization(
       `INSERT INTO task_plan_rounds(task_id,round,binding_id,wiki_url,updated_at)
     SELECT ?,?,b.id,b.wiki_url,? FROM projects p
     LEFT JOIN space_feishu_bindings b ON p.space_id=b.space_id AND b.enabled=1
-    WHERE p.id=? AND (b.id IS NOT NULL OR p.delivery_settings IS NOT NULL)
-      AND EXISTS (SELECT 1 FROM tasks t WHERE t.id=?) ON CONFLICT(task_id,round) DO NOTHING`,
+    WHERE p.id=? AND EXISTS (SELECT 1 FROM tasks t WHERE t.id=?
+      AND (t.plan_review=1 OR b.id IS NOT NULL OR p.delivery_settings IS NOT NULL)) ON CONFLICT(task_id,round) DO NOTHING`,
     )
     .bind(taskId, round, Date.now(), projectId, taskId);
 }

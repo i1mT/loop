@@ -138,6 +138,43 @@ export async function getDeliveryRetry(db: Db, taskId: string): Promise<Delivery
 
 type AgentDeliveryRequest = { daemonId: string; leaseId: string; sessionId: string; summary: string };
 
+export async function resumePreviewDelivery(taskId: string, round: number, source: AgentDeliveryRequest) {
+  const db = await getDb();
+  const at = now();
+  const detail = `智能体已请求继续预览部署。${source.summary}`;
+  const result = await db.batchReturning([
+    projectLock(db, taskId),
+    db.prepare(`SELECT id FROM tasks WHERE id=? FOR UPDATE`).bind(taskId),
+    notificationContext(db, taskId, detail),
+    db.prepare(`WITH target AS (
+      SELECT t.id,t.round,l.id AS lease_id FROM tasks t
+      JOIN task_delivery d ON d.task_id=t.id AND d.round=t.round
+      JOIN leases l ON l.task_id=t.id AND l.id=? AND l.daemon_id=t.machine_id
+      WHERE t.id=? AND t.round=? AND t.stage IN ('running','needs_you') AND t.machine_id=?
+        AND t.head_sha IS NULL AND t.pr_number IS NULL AND t.merge_sha IS NULL
+        AND l.released=0 AND l.expires_at>?
+        AND d.state->>'previewMerge' IS NULL AND d.state->>'includedPreviewMerge' IS NOT NULL
+        AND d.state->>'productionMerge' IS NULL
+        AND d.state->'recovery' @> '[{"environment":"preview","action":"repair"}]'::jsonb
+        AND EXISTS (SELECT 1 FROM sessions s WHERE s.id=? AND s.state='idle' AND s.id=(
+          SELECT id FROM sessions WHERE task_id=t.id ORDER BY created_at DESC LIMIT 1))
+        AND NOT EXISTS (SELECT 1 FROM inbox i WHERE i.delivered_at IS NULL AND
+          (i.task_id=t.id OR i.session_id IN (SELECT id FROM sessions WHERE task_id=t.id)))
+      FOR UPDATE OF d,l
+    ), saved AS (
+      UPDATE task_delivery d SET next_at=0,state=d.state || jsonb_build_object(
+        'previewMerge',d.state->'includedPreviewMerge','retryDeployment',?::text)
+      FROM target x WHERE d.task_id=x.id AND d.round=x.round
+    ), released AS (
+      UPDATE leases SET released=1 WHERE id IN (SELECT lease_id FROM target)
+    ), activity AS (
+      INSERT INTO notifications(task_id,kind,body,created_at) SELECT id,'delivery_resume',?,? FROM target
+    ) UPDATE tasks SET stage='preview_deploy',error=NULL,updated_at=? WHERE id IN (SELECT id FROM target)`)
+      .bind(source.leaseId, taskId, round, source.daemonId, at, source.sessionId, newId(), detail, at, at),
+  ]);
+  return result[3].rowCount === 1;
+}
+
 export async function resumeProductionDelivery(taskId: string, round: number, source: string | AgentDeliveryRequest) {
   const db = await getDb();
   const at = now();

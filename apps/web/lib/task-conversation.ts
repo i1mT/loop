@@ -52,7 +52,7 @@ async function updateConversation(task: TaskRow, action: "send" | ReturnStage | 
     FROM moved a JOIN projects p ON p.id=a.project_id
     LEFT JOIN task_plan_rounds old ON old.task_id=a.id AND old.round=a.round-1
     LEFT JOIN space_feishu_bindings b ON b.space_id=p.space_id AND b.enabled=1
-    WHERE ? AND (COALESCE(old.binding_id,b.id) IS NOT NULL OR p.delivery_settings IS NOT NULL) ON CONFLICT(task_id,round) DO NOTHING
+    WHERE ? AND (COALESCE(old.binding_id,b.id) IS NOT NULL OR p.delivery_settings IS NOT NULL OR EXISTS (SELECT 1 FROM tasks t WHERE t.id=a.id AND t.plan_review=1)) ON CONFLICT(task_id,round) DO NOTHING
   ), revise_plan AS (
     UPDATE task_plan_rounds r SET phase='analyzing',revision=r.revision+1,approved_revision=NULL,
       continuation_id=NULL,sync_error=NULL,retry_at=0,locked_until=0,updated_at=?

@@ -13,18 +13,18 @@ import { Readable, Writable } from "node:stream";
 import * as acp from "@agentclientprotocol/sdk";
 import { Client as McpClient } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
-import { PROGRESS_TOOL, REPORT_TOOL, type ProgressReport, type TestReport } from "../delivery-tools/result.ts";
+import { PLAN_TOOL, PROGRESS_TOOL, PUBLISH_TOOL, REPORT_TOOL, type WorkReport, type TestReport } from "../delivery-tools/result.ts";
 
 const cwds = new Map<string, string>();
 const cancelled = new Set<string>();
 const servers = new Map<string, acp.LoadSessionRequest["mcpServers"]>();
 
-async function reportToLoop(sessionId: string, input: TestReport | ProgressReport): Promise<void> {
-  const toolName = "action" in input ? PROGRESS_TOOL : REPORT_TOOL;
+async function reportToLoop(sessionId: string, input: TestReport | WorkReport): Promise<void> {
   const server = servers.get(sessionId)?.find((entry) => entry.name === "loop");
   if (!server || !("command" in server)) throw new Error("Loop 测试工具没有注入到原会话");
+  const toolName = "action" in input ? input.action === "submit_plan" ? PLAN_TOOL : PROGRESS_TOOL : server.args.includes("publish") ? PUBLISH_TOOL : REPORT_TOOL;
   if (process.env.FAKE_TEST_CLI && "verdict" in input) {
-    execFileSync(server.command, [...server.args, "submit", input.verdict, input.summary]);
+    execFileSync(server.command, [...server.args.slice(0, 2), "submit", input.verdict, input.summary]);
     return;
   }
   const transport = new StdioClientTransport({ command: server.command, args: server.args });
@@ -78,7 +78,8 @@ async function runPrompt(sessionId: string, text: string, client: Client): Promi
     if (text.includes("本轮要求：先形成技术方案")) {
       const plan = ["背景", "目标", "技术实现", "改动点", "验证方式", "风险与回滚"]
         .map((section) => `## ${section}\n说明在一次性仓库里的实现、验证与维护步骤。`).join("\n");
-      await say(client, sessionId, `<loop-technical-plan>\n# 交付流程验证\n${plan}\n</loop-technical-plan>`);
+      if (process.env.FAKE_PLAN_TEXT_ONLY) await say(client, sessionId, `<loop-technical-plan>\n# 交付流程验证\n${plan}\n</loop-technical-plan>`);
+      else await reportToLoop(sessionId, { action: "submit_plan", title: "交付流程验证", markdown: plan });
       return { stopReason: "end_turn" };
     }
     if (text.includes("【Loop 方案执行")) {
@@ -166,6 +167,9 @@ async function runPrompt(sessionId: string, text: string, client: Client): Promi
     for (let i = 0; i < 8; i++) {
       await say(client, sessionId, `发布步骤 ${i + 1}\n`);
       await sleep(50);
+    }
+    if (text.includes(PUBLISH_TOOL) && !text.includes("publish-text-only")) {
+      await reportToLoop(sessionId, { verdict: "passed", summary: "已验证发布成功" });
     }
     await say(client, sessionId, "发布结果：成功");
     return { stopReason: "end_turn" };

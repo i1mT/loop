@@ -171,7 +171,7 @@ test("只有 Cloudflare 网关要求时，daemon 才触发后台补做", async (
   }
 });
 
-test("重试发布时，未加入开发循环的原会话也实时回传输出", async () => {
+for (const mode of ["tool", "text"] as const) test(`旧流程发布结果由工具决定：${mode}`, async () => {
   const forge = new FakeForge();
   const dataDir = tempDir("loopd-pub-forward-");
   const repo = await forge.ensureCheckout({ githubRepo: "example/demo", dataDir });
@@ -191,7 +191,7 @@ test("重试发布时，未加入开发循环的原会话也实时回传输出",
       data = { claim: claimed ? null : { leaseId: "publish-lease", task: { id: "publish", title: "演示发布", githubRepo: "example/demo", mainRef: "main", job: "publish", sessionId: sid, mergeSha } } };
       claimed = true;
     } else if (url.includes("/inbox?")) {
-      data = { items: [{ id: 1, kind: "message", body: "publish-progress" }] };
+      data = { items: [{ id: 1, kind: "message", body: `publish-progress ${mode === "text" ? "publish-text-only" : ""}` }] };
     } else if (url.endsWith("/events")) {
       const chunks: Buffer[] = [];
       for await (const chunk of req) chunks.push(Buffer.from(chunk));
@@ -205,7 +205,10 @@ test("重试发布时，未加入开发循环的原会话也实时回传输出",
       }
       if (replies.some((event) => event.payload.text?.includes("发布结果：成功"))) calls.push("result-event");
     } else if (url.endsWith("/complete")) {
-      calls.push("complete");
+      const chunks: Buffer[] = [];
+      for await (const chunk of req) chunks.push(Buffer.from(chunk));
+      const { outcome } = JSON.parse(Buffer.concat(chunks).toString());
+      calls.push(outcome);
       controller.abort();
     }
     res.writeHead(200, { "content-type": "application/json" });
@@ -216,7 +219,7 @@ test("重试发布时，未加入开发循环的原会话也实时回传输出",
   const timer = setTimeout(() => controller.abort(), 10_000);
   try {
     await serve({ gateway: `http://127.0.0.1:${(server.address() as { port: number }).port}`, token: "fixture", daemonId: "fixture", dataDir, specs: { fake: FAKE_SPEC }, forge, tickMs: 10, signal: controller.signal, log: () => {} });
-    assert.deepEqual(calls, ["progress", "result-event", "complete"]);
+    assert.deepEqual(calls, ["progress", "result-event", mode === "text" ? "agent_done" : "published"]);
   } finally {
     clearTimeout(timer);
     server.close();
@@ -374,3 +377,55 @@ for (const scenario of ["blocked", "resume", "dirty", "complete", "text-only"] a
     }
   });
 }
+
+for (const mode of ["tool", "text"] as const) test(`技术方案由工具交接：${mode}`, async () => {
+  const forge = new FakeForge();
+  const dataDir = tempDir("loopd-plan-handoff-");
+  const repo = await forge.ensureCheckout({ githubRepo: "example/demo", dataDir });
+  const specs = { fake: { ...FAKE_SPEC, env: { FAKE_DELIVERY: "1", ...(mode === "text" ? { FAKE_PLAN_TEXT_ONLY: "1" } : {}) } } };
+  const controller = new AbortController();
+  let claimed = false;
+  let outcome: { endpoint: string; body: { title?: string; action?: string; round?: number; markdown?: string } } | undefined;
+  const server = createServer(async (req, res) => {
+    let result: unknown = { ok: true };
+    const endpoint = req.url ?? "";
+    if (endpoint === "/api/daemon/claim") {
+      result = { claim: claimed ? null : { leaseId: "plan-lease", task: {
+        id: "plan", title: "技术方案", body: "示例任务", githubRepo: "example/demo", mainRef: "main",
+        repoPath: repo, agent: "fake", job: "work", round: 1, technicalPlan: { required: true, phase: "analyzing" },
+      } } };
+      claimed = true;
+    } else if (endpoint.includes("/technical-plan?")) {
+      result = { plan: { phase: "analyzing" } };
+    } else if (endpoint.endsWith("/technical-plan") || endpoint.endsWith("/progress")) {
+      const chunks: Buffer[] = [];
+      for await (const chunk of req) chunks.push(Buffer.from(chunk));
+      outcome = { endpoint, body: JSON.parse(Buffer.concat(chunks).toString()) };
+      controller.abort();
+    }
+    res.writeHead(200, { "content-type": "application/json" });
+    res.end(JSON.stringify(result));
+  });
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  const timer = setTimeout(() => controller.abort(), 12_000);
+  try {
+    const { port } = server.address() as { port: number };
+    await serve({ gateway: `http://127.0.0.1:${port}`, token: "fixture", daemonId: "fixture", dataDir, specs, forge, tickMs: 10, signal: controller.signal, log: () => {} });
+    assert.ok(outcome);
+    assert.equal(forge.prs.length, 0);
+    if (mode === "tool") {
+      assert.ok(outcome.endpoint.endsWith("/technical-plan"));
+      assert.equal(outcome.body.title, "交付流程验证");
+      assert.equal(outcome.body.round, 1);
+      assert.match(outcome.body.markdown ?? "", /## 验证方式/);
+    } else {
+      assert.ok(outcome.endpoint.endsWith("/progress"));
+      assert.equal(outcome.body.action, "blocked");
+    }
+  } finally {
+    clearTimeout(timer);
+    server.close();
+    await once(server, "close");
+  }
+});

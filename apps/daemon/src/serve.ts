@@ -5,7 +5,7 @@
 import { advanceDelivery, type DeliveryStep } from "./delivery.ts";
 import { clearProgress, progressDirectory, progressInstruction } from "./delivery-tools/progress.ts";
 import { readProgress, type ProgressReport } from "./delivery-tools/result.ts";
-import { runEnvironmentTest } from "./delivery-tools/run-test.ts";
+import { runReportedStage } from "./delivery-tools/run-stage.ts";
 import { DAEMON_CAPABILITIES, compareDaemonVersions, isDeliveryStage, seedInstruction, type DeliverySettings, type DeliveryState, type ReleaseTask, type SeedRef, type Stage } from "@loop/core";
 import { execFileSync } from "node:child_process";
 import { existsSync, readFileSync } from "node:fs";
@@ -13,7 +13,6 @@ import { hostname } from "node:os";
 import { join } from "node:path";
 import {
   TECHNICAL_PLAN_INSTRUCTION,
-  extractTechnicalPlan,
   continuationPrompt,
   type TechnicalPlanState,
 } from "./technical-plan/contract.ts";
@@ -30,10 +29,8 @@ import { checkProjectSetup, type SetupJob } from "./setup-check.ts";
 import { probeAgentOptions, type AgentOptions } from "./agent-options.ts";
 import { BUILTIN_SPECS } from "./agents.ts";
 import {
-  parseVerdict,
   publishPrompt,
   PublishUnavailableError,
-  runPublishInSession,
   syncToMergedMain,
 } from "./publish-agent.ts";
 import { GitHubForge, GitLabForge, parseRemoteUrl, type Forge, type PrRef } from "./forge.ts";
@@ -502,7 +499,7 @@ export async function serve(opts: ServeOptions): Promise<(() => Promise<void>) |
         const m = d.store.getMeta(sid);
         if (!m) continue;
         const report = m.state === "idle" && m.stopReason === "end_turn" ? readProgress(a.taskProgressDir) : null;
-        if (report && report.action !== "development_complete" && await handleTaskProgress(ctx, sid, a, m.cwd, report)) continue;
+        if (report && report.action !== "development_complete" && report.action !== "submit_plan" && await handleTaskProgress(ctx, sid, a, m.cwd, report)) continue;
         if (
           a.technicalPlan &&
           ["idle", "needs_you"].includes(m.state) &&
@@ -581,7 +578,7 @@ export async function serve(opts: ServeOptions): Promise<(() => Promise<void>) |
             wt,
             mainBranch: a.mainBranch,
             title: a.title,
-            body: prBody(ctx, sid, a),
+            body: prBody(ctx, a, summary),
             pr: a.pr,
           });
           if (pub) {
@@ -627,7 +624,7 @@ export async function serve(opts: ServeOptions): Promise<(() => Promise<void>) |
               round: a.round,
               head,
               pr: a.pr,
-              markdown: `## 实际改动与验证\n${summary ?? lastAgentReport(d, sid, 59000)}\n\n提交：${head}\nPR：${a.pr?.url ?? "尚未创建"}`,
+              markdown: `## 实际改动与验证\n${summary ?? "根据人工请求重新推送已有改动。"}\n\n提交：${head}\nPR：${a.pr?.url ?? "尚未创建"}`,
             },
           });
         await reportImplementation(ctx, sid, a, head, summary);
@@ -786,13 +783,13 @@ async function forwardEvents(
 /** 工具只提交意图。等工作轮结束并回传会话状态后，才由网关推进任务。 */
 async function handleTaskProgress(ctx: Ctx, sid: string, a: ActiveSession, cwd: string, report: ProgressReport): Promise<boolean> {
   if (a.forwarded < ctx.d.store.lastSeq(sid)) return true;
-  if (report.action === "resume_production") {
+  if (report.action === "resume_production" || report.action === "resume_preview") {
     const changes = await git(cwd, "status", "--porcelain");
     const ahead = await git(cwd, "rev-list", "--count", `origin/${a.mainBranch}..HEAD`);
     if (!a.delivery || changes.trim() || ahead.trim() !== "0") {
       clearProgress(a.taskProgressDir);
       ctx.d.store.append(sid, { kind: "check", payload: { name: "publish", ok: false,
-        output: "继续生产部署需要已合入的版本和干净的工作树。请用 development_complete 交接代码改动。" } });
+        output: "继续部署需要已合入的版本和干净的工作树。请用 development_complete 交接代码改动。" } });
       return false;
     }
   }
@@ -803,7 +800,7 @@ async function handleTaskProgress(ctx: Ctx, sid: string, a: ActiveSession, cwd: 
     clearProgress(a.taskProgressDir);
     // 等新消息时不要补提交，或把阻塞轮次重新送去审核。
     a.reportedHead = currentHead(cwd);
-    if (report.action === "resume_production") ctx.active.delete(sid);
+    if (report.action !== "blocked") ctx.active.delete(sid);
     return true;
   }
   if ([400, 401, 403, 404, 409].includes(result.status)) {
@@ -926,7 +923,17 @@ async function handleTechnicalPlan(
       return true;
     }
     try {
-      const plan = extractTechnicalPlan(lastAgentReport(ctx.d, sid, 65000));
+      const submission = readProgress(a.taskProgressDir);
+      if (submission?.action !== "submit_plan") {
+        if (a.reportedHead === meta.base) return true;
+        if (!meta.handoffReminderSent && ctx.d.canStartInboxTurn(sid)) {
+          ctx.d.store.updateMeta(sid, { handoffReminderSent: true });
+          ctx.d.reply(sid, TECHNICAL_PLAN_INSTRUCTION + progressInstruction(a.taskProgressDir));
+        } else if (meta.handoffReminderSent) {
+          await blockWorkHandoff(ctx, sid, a, meta.base, "本轮尚未通过工具提交方案。回复智能体后可继续。");
+        }
+        return true;
+      }
       const result = await ctx.gw.call<{ error?: string }>(
         "POST",
         `/api/daemon/tasks/${a.taskId}/technical-plan`,
@@ -934,8 +941,8 @@ async function handleTechnicalPlan(
           daemonId: ctx.daemonId,
           leaseId: a.leaseId,
           round: a.round,
-          title: plan.title,
-          markdown: plan.markdown,
+          title: submission.title,
+          markdown: submission.markdown,
           baselineHead: meta.base,
         },
       );
@@ -943,6 +950,8 @@ async function handleTechnicalPlan(
         throw new Error(
           result.data.error ?? `保存方案失败（${result.status}）`,
         );
+      clearProgress(a.taskProgressDir);
+      ctx.d.store.updateMeta(sid, { handoffReminderSent: undefined });
     } catch (e) {
       ctx.log(`任务 ${a.taskId} 技术方案尚未保存：${(e as Error).message}`);
       a.retryAt = Date.now() + 20000;
@@ -1003,29 +1012,7 @@ export function buildPrompt(
   return `${template}${project}${plan}${started}\n\n## 任务\n标题：${title}\n\n${body || "（没有补充说明）"}`;
 }
 
-/** 最近一轮智能体的回复（交付报告），用作 PR 正文 */
-function lastAgentReport(d: LoopDaemon, sid: string, limit = 3000): string {
-  const events = d.store.read(sid);
-  let from = 0;
-  events.forEach((e, i) => {
-    if (e.kind === "message" && (e.payload as { role: string }).role === "user")
-      from = i + 1;
-  });
-  return events
-    .slice(from)
-    .filter(
-      (e) =>
-        e.kind === "message" &&
-        (e.payload as { role: string }).role === "agent",
-    )
-    .map((e) => (e.payload as { text: string }).text)
-    .join("")
-    .trim()
-    .slice(0, limit);
-}
-
-function prBody(ctx: Ctx, sid: string, a: ActiveSession): string {
-  const report = lastAgentReport(ctx.d, sid);
+function prBody(ctx: Ctx, a: ActiveSession, report: string | null): string {
   return [
     a.body || "（没有补充说明）",
     "",
@@ -1184,6 +1171,9 @@ async function startOrReattach(ctx: Ctx, claim: Claim): Promise<void> {
       }
     }
     if (round > 1) title = `${base.title}（第 ${round} 轮）`;
+    if (t.technicalPlan?.phase === "analyzing" && meta.planRound !== round) {
+      d.store.updateMeta(sid, { planRound: round, analysisOnly: true });
+    }
     if (meta.taskProgressDir !== base.taskProgressDir) {
       if (d.isLive(sid)) await d.cancel(sid, { local: true });
       d.store.updateMeta(sid, { taskProgressDir: base.taskProgressDir });
@@ -1341,7 +1331,7 @@ async function runDelivery(ctx: Ctx, claim: Claim, lease: PublishLease): Promise
         const result = await runShell(command, wt.path, TEST_TIMEOUT_MS);
         if (result.code !== 0 || result.timedOut) throw new Error(`同步 dev 后项目测试失败：${tail(result.output, 1500)}`);
       },
-      test: (prompt) => runEnvironmentTest(ctx.d, sid, prompt, PUBLISH_TIMEOUT_MS, () => !lease.lost),
+      test: (prompt) => runReportedStage(ctx.d, sid, prompt, PUBLISH_TIMEOUT_MS, () => !lease.lost),
     });
     if (step.repair && !step.repairProduction && step.state.previewMerge === null) {
       await forge.fetch(meta.repo);
@@ -1503,34 +1493,9 @@ async function runPublish(
     if (!target) return fail("发布目标工作树没有有效的 HEAD");
     const note = await drainPublishMessages(ctx, sid);
     const prompt = `${publishPrompt(target, t.mainRef, merged.mergeSha)}${note ? `\n\n## 用户补充的发布要求\n${note}` : ""}`;
-    const r = await runPublishInSession(
-      d,
-      sid,
-      prompt,
-      PUBLISH_TIMEOUT_MS,
-      { resetWaiting: !!t.mergeSha },
-    );
-    if (r.state === "idle") {
-      // 智能体明确说成功/失败就直接定；没有按约定给出结论才交给人确认
-      const v = parseVerdict(r.reply);
-      result =
-        v.verdict === "success"
-          ? "published"
-          : v.verdict === "failure"
-            ? "failed"
-            : "agent_done";
-      output = v.summary || "（智能体没有给出说明）";
-      if (v.verdict === "failure") output = `发布失败：${output}`;
-    } else {
-      // 已经合并、发布轮却没有正常结束：不能断言失败，也不能自动重跑；交给人确认线上结果。
-      result = "agent_done";
-      const summary = r.state === "silent"
-        ? `智能体超过 ${PUBLISH_TIMEOUT_MS / 60_000} 分钟没有更新，发布会话已结束。线上是否完成发布需要确认。`
-        : r.state === "needs_you"
-          ? "发布过程中智能体请求人工处理，会话已结束。请查看会话和线上结果。"
-          : "发布会话中断，线上是否完成发布需要确认。";
-      output = r.reply ? `${summary}\n\n${tail(r.reply, 1200)}` : summary;
-    }
+    const report = await runReportedStage(d, sid, prompt, PUBLISH_TIMEOUT_MS, () => !lease.lost, "publish");
+    result = report.verdict === "passed" ? "published" : report.verdict === "failed" ? "failed" : "agent_done";
+    output = report.output;
   } catch (e) {
     if (e instanceof PublishUnavailableError) {
       // 守护进程重启后会话会变成 crashed/needs_you；这是“发布被中断”，不是代码或部署失败。

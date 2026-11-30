@@ -17,6 +17,7 @@ import {
   approveTechnicalPlan,
   getTechnicalPlan,
   recordTaskResult,
+  taskPlanInitialization,
 } from "./task-plan/service.ts";
 import {
   canDrainWorkInbox,
@@ -83,7 +84,8 @@ export async function claim(
            AND (t.stage IN ('queued', 'approved')
              OR (t.stage='preview_deploy' AND EXISTS (SELECT 1 FROM leases l WHERE l.task_id=t.id AND l.daemon_id=t.machine_id AND l.released=0 AND l.expires_at>${t}))
              OR (t.stage IN ('needs_you','plan_approved','plan_reviewing')
-                 AND EXISTS (SELECT 1 FROM inbox i WHERE i.task_id=t.id AND i.delivered_at IS NULL)
+                 AND (t.stage='plan_approved' OR EXISTS (SELECT 1 FROM inbox i WHERE i.delivered_at IS NULL AND
+                   (i.task_id=t.id OR i.session_id IN (SELECT id FROM sessions WHERE task_id=t.id))))
                  AND NOT EXISTS (SELECT 1 FROM leases l WHERE l.task_id=t.id AND l.released=0 AND l.expires_at>?))
              OR (t.stage IN ('running', 'publishing', 'preview_deploy', 'preview_test', 'production_review', 'production_deploy', 'production_test') AND NOT EXISTS (SELECT 1 FROM leases l WHERE l.task_id=t.id AND l.released=0 AND l.expires_at>?))
              OR (t.stage = 'reviewing' AND t.head_sha IS NULL AND NOT EXISTS (SELECT 1 FROM leases l WHERE l.task_id=t.id AND l.released=0 AND l.expires_at>?)))
@@ -147,6 +149,11 @@ export async function claim(
     task.stage === "publishing" || task.stage === "approved"
       ? "publish"
       : "work";
+  let technicalPlan = await getTechnicalPlan(db, task.id, task.round);
+  if (!technicalPlan && supportsTechnicalPlan && task.plan_review && !task.plan_approved && ["queued", "running", "needs_you"].includes(task.stage)) {
+    await taskPlanInitialization(db, task.id, task.project_id, task.round).run();
+    technicalPlan = await getTechnicalPlan(db, task.id, task.round);
+  }
   const project = await getProject(task.project_id);
   const delivery = await getDelivery(db, task.id, task.round);
   const session = await db
@@ -190,17 +197,10 @@ export async function claim(
       round: task.round ?? 1,
       seedBranch: task.seed_branch ?? null,
       seedSha: task.seed_sha ?? null,
-      technicalPlan: await getTechnicalPlan(db, task.id, task.round ?? 1).then(
-        (p) =>
-          p
-            ? {
-                required: true,
-                phase: p.phase,
-                revision: p.revision,
-                documentUrl: p.documentUrl,
-              }
-            : null,
-      ),
+      technicalPlan: technicalPlan ? {
+        required: true, phase: technicalPlan.phase, revision: technicalPlan.revision,
+        documentUrl: technicalPlan.documentUrl,
+      } : null,
     },
   };
 }
@@ -322,7 +322,7 @@ export async function transitionTo(
     return { stage: task.stage, rejected: false };
   // 需要方案审核、且方案还没批准：这一轮结束时只是交出方案，进入方案审核
   if (
-    state === "idle" &&
+    state === "idle" && !explicitWorkHandoff &&
     task.stage === "running" &&
     task.plan_review &&
     !task.plan_approved

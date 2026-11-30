@@ -101,6 +101,12 @@
 
 预览测试和生产回归在恢复原 ACP 会话时挂载 `report_environment_test`。智能体提交 `verdict`（`passed`、`failed`、`blocked`）和非空 `summary`。适配器未展示该工具时可用提示里的命令行入口。聊天报告供人查看，只有工具提交会作为测试结论。每次测试使用独立入口，守护进程继续用同一交付接口回传，网关按当前阶段、轮次和租约保存。旧版因无法识别预览结论而停住的任务支持重新领取并测试。
 
+### 智能体交接
+
+工作会话的 `submit_technical_plan` 向 `technical-plan` 接口提交独立的 `title` 和 `markdown`。`report_task_progress` 交接开发、记录阻碍或恢复已合入的预览和生产部署。开发走 `head`，阻碍和部署恢复走 `POST /api/daemon/tasks/:id/progress`，根据当前会话、轮次和租约处理。
+
+旧流程的发布会话使用 `report_publish_result` 提交 `passed`、`failed` 或 `blocked` 及摘要。守护进程通过 `complete` 回传结论。发布结论缺失或会话中断时，任务进入发布待确认。
+
 ### daemon 兼容性
 
 daemon 启动时通过 `hello` 上报版本，空闲时随领取请求、工作时随租约心跳继续上报。网关在领取响应中返回推荐版本，取自该次网关构建使用的 `apps/daemon/package.json`。机器列表和详情对低于推荐版本的机器显示更新提示，版本比较使用主、次和修订号。旧版仅通过 `hello` 上报的版本同样生效。

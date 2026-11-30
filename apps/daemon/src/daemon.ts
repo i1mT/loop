@@ -12,7 +12,7 @@ import {
 } from "./acp/agent-conn.ts";
 import { BUILTIN_SPECS } from "./agents.ts";
 import { clearProgress, progressTools } from "./delivery-tools/progress.ts";
-import { readProgress } from "./delivery-tools/result.ts";
+import { readProgress, readReport } from "./delivery-tools/result.ts";
 import { decide } from "./policy.ts";
 import { applyModelConfig, type ConfigOption } from "./agent-options.ts";
 import { SessionStore, type SessionMeta, type SessionState } from "./store.ts";
@@ -48,7 +48,7 @@ interface Live {
   cancelRequested: boolean;
   closing: boolean;
   turn: Promise<void> | null;
-  queue: string[];
+  queue: { text: string; reportDir?: string }[];
   /** 本轮是否收到过智能体的消息/思考/工具调用（pi-acp 等会把模型报错吞掉，表现为空的 end_turn） */
   turnOutput: boolean;
 }
@@ -282,27 +282,27 @@ export class LoopDaemon extends EventEmitter {
   }
 
   /** 发送用户消息：会话空闲时立即开始新一轮，否则排队到本轮结束后执行 */
-  reply(id: string, text: string): void {
+  reply(id: string, text: string, reportDir?: string): void {
     const live = this.live.get(id);
     if (!live) throw new Error("会话没有在运行，请先 resume");
     if (live.turn) {
-      live.queue.push(text);
+      live.queue.push({ text, reportDir });
       return;
     }
-    this.enqueueTurn(id, text);
+    this.enqueueTurn(id, text, reportDir);
   }
 
-  private enqueueTurn(id: string, text: string): void {
+  private enqueueTurn(id: string, text: string, reportDir?: string): void {
     const live = this.live.get(id)!;
     this.setState(id, "running");
-    live.turn = this.runTurn(id, text).finally(() => {
+    live.turn = this.runTurn(id, text, reportDir).finally(() => {
       live.turn = null;
       const next = live.queue.shift();
-      if (next !== undefined && this.live.has(id)) this.enqueueTurn(id, next);
+      if (next !== undefined && this.live.has(id)) this.enqueueTurn(id, next.text, next.reportDir);
     });
   }
 
-  private async runTurn(id: string, text: string): Promise<void> {
+  private async runTurn(id: string, text: string, reportDir?: string): Promise<void> {
     const live = this.live.get(id);
     const meta = this.store.getMeta(id);
     if (!live || !meta?.externalId) return;
@@ -316,7 +316,7 @@ export class LoopDaemon extends EventEmitter {
       const stop = await live.conn.prompt(meta.externalId, text);
       const reason = normalizeStop(stop, live.cancelRequested);
       if (reason === "end_turn" && !live.turnOutput && !live.cancelRequested &&
-        !(meta.taskProgressDir && readProgress(meta.taskProgressDir))) {
+        !(reportDir ? readReport(reportDir) : meta.taskProgressDir && readProgress(meta.taskProgressDir))) {
         // 没有任何输出就正常结束：多半是模型调用失败被适配器吞掉（如凭证无效），不能当作“做完了”
         this.store.append(id, {
           kind: "error",

@@ -7,7 +7,7 @@ import { createProject, createTask, getTask, updateProject } from "./tasks.ts";
 import { hello } from "./machines.ts";
 import { taskDaemonUpdate } from "./daemon-compatibility.ts";
 import { ackInbox, claim, markTaskNeedsYou, reportHead } from "./daemon-api.ts";
-import { deliveryAction, deliveryCandidates, getDelivery, getDeliveryRetry, previousProductionRecovery, reportDelivery, resumeProductionDelivery } from "./delivery.ts";
+import { deliveryAction, deliveryCandidates, getDelivery, getDeliveryRetry, previousProductionRecovery, reportDelivery, resumePreviewDelivery, resumeProductionDelivery } from "./delivery.ts";
 import { acceptTechnicalPlan, approveTechnicalPlan, getTechnicalPlan } from "./task-plan/service.ts";
 import { processTaskPlans } from "./task-plan/process.ts";
 
@@ -61,7 +61,12 @@ for (const recovery of ["人工", "智能体"]) test(`交付流程：本地技�
   assert.equal(await claim(id, [], true, true), null);
   const recovered = (await claim(id, [], true, true, [], undefined, true))!;
   assert.equal(recovered.task.sessionId, id);
-  const repair = { ...fromValidation, next: "running", state: { previewPassed: false, previewMerge: null }, repair: "修复预览字号后重新提交" } as const;
+  const repair = {
+    ...fromValidation, next: "running", state: {
+      previewPassed: false, previewMerge: null, includedPreviewMerge: sha,
+      recovery: [{ environment: "preview", sha, action: "repair", reason: "预览未通过" }],
+    }, repair: "修复预览字号后重新提交",
+  } satisfies Parameters<typeof reportDelivery>[1];
   assert.equal(await reportDelivery(recovered.leaseId, repair), true);
   assert.equal(await reportDelivery(recovered.leaseId, repair), false);
   const fixing = (await claim(id, [], true, true, [], undefined, true))!;
@@ -70,10 +75,21 @@ for (const recovery of ["人工", "智能体"]) test(`交付流程：本地技�
   assert.equal(fixing.task.prNumber, null);
   const inbox = await db.prepare("SELECT id,body FROM inbox WHERE task_id=?").bind(task.id).all<{id: number; body: string}>();
   assert.deepEqual(inbox.results.map((message) => message.body), [repair.repair]);
-  await db.prepare("UPDATE inbox SET delivered_at=? WHERE id=?").bind(Date.now(), inbox.results[0].id).run();
-  assert.equal((await reportHead(id, fixing.leaseId, id, sha, { branch: "loop/demo", prNumber: 4 })).ok, true);
-  const redeploy = (await claim(id, [], true, true))!;
-  assert.equal(await reportDelivery(redeploy.leaseId, { ...fromPreview, next: "preview_test", state: { previewMerge: sha, previewSha: sha } }), true);
+  const resumePreview = { daemonId: id, leaseId: fixing.leaseId, sessionId: id, summary: "已验证环境恢复" };
+  assert.equal(await resumePreviewDelivery(task.id, 1, resumePreview), false, "等原会话收到修复消息");
+  await ackInbox(inbox.results[0].id);
+  if (recovery === "智能体") {
+    assert.equal(await resumePreviewDelivery(task.id, 2, resumePreview), false);
+    assert.equal(await resumePreviewDelivery(task.id, 1, { ...resumePreview, leaseId: recovered.leaseId }), false);
+    assert.equal(await resumePreviewDelivery(task.id, 1, resumePreview), true);
+    assert.equal(await resumePreviewDelivery(task.id, 1, resumePreview), false);
+    assert.equal((await getDelivery(db, task.id, 1))?.state.previewMerge, sha);
+    assert.ok((await getDelivery(db, task.id, 1))?.state.retryDeployment);
+  } else {
+    assert.equal((await reportHead(id, fixing.leaseId, id, sha, { branch: "loop/demo", prNumber: 4 })).ok, true);
+  }
+  const redeploy = (await claim(id, [], true, true, [], undefined, true, false, true))!;
+  assert.equal(await reportDelivery(redeploy.leaseId, { ...fromPreview, next: "preview_test", state: { previewMerge: sha, previewSha: sha, retryDeployment: null } }), true);
   const retest = (await claim(id, [], true, true))!;
   assert.equal(await reportDelivery(retest.leaseId, { ...fromValidation, next: "production_review", state: { previewPassed: true } }), true);
   const another = await createTask({ projectId: project.id, title: "共享发版" });

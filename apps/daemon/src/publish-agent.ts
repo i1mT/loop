@@ -22,12 +22,8 @@ export function publishPrompt(targetSha: string, mainBranch: string, mergedSha =
     `发布目标是当前 HEAD（${targetSha}）。部署确认号、版本号都使用这个完整提交，不要使用更早的合并提交。`,
     "现在请把它发布到生产环境：阅读项目 AGENTS.md（以及它引用的文档）里关于部署/发布的约定，按约定执行。不要改动代码、不要提交。",
     "发布过程中遇到可以自行解决的问题（例如测试失败、构建失败、数据库迁移冲突、配置位置、依赖或临时服务状态），请直接排查并修复，然后继续发布，不要因为一次失败就停下。只有涉及不可逆的数据删除/覆盖、可能造成重大线上影响，或确实缺少只有人才能提供的信息时，才停下来。",
-    "如果必须停下，请在最后一行写「发布结果：失败（需要人工：具体需要什么）」，不要只写“失败了”就结束。",
     "注意：这是个独立的工作树，被 git 忽略的本地配置文件（如 .env）不在这里；部署需要的令牌和配置请按 AGENTS.md 写明的固定位置读取。",
     "如果 AGENTS.md 里找不到发布方式，不要猜，直接说明缺什么并结束。",
-    "结束时先用几句话说明：做了什么、线上地址或版本、有没有失败的步骤；最后另起一行，只写下面两种之一（系统据此判定，不要改措辞）：",
-    "发布结果：成功",
-    "发布结果：失败（一句话原因）",
   ].join("\n");
 }
 
@@ -57,7 +53,7 @@ export async function runPublishInSession(
   sid: string,
   prompt: string,
   timeoutMs: number,
-  options: { resetWaiting?: boolean; mcpServers?: SessionMcpServers } = {},
+  options: { resetWaiting?: boolean; mcpServers?: SessionMcpServers; reportDir?: string } = {},
 ): Promise<PublishRun> {
   const wasLive = d.isLive(sid);
   if (!wasLive) await d.resume(sid, options.mcpServers);
@@ -77,7 +73,7 @@ export async function runPublishInSession(
   if (before.state !== "idle") throw new PublishUnavailableError(before.state);
   if (wasLive && options.mcpServers?.length) await d.attachSessionTools(sid, options.mcpServers);
   const mark = d.store.lastSeq(sid);
-  d.reply(sid, prompt);
+  d.reply(sid, prompt, options.reportDir);
   const state = await d.waitFor(sid, settled, timeoutMs, { whileOutputContinues: true })
     .then((end) => end.state)
     .catch((error: unknown) => {
@@ -91,23 +87,4 @@ export async function runPublishInSession(
     .join("")
     .trim();
   return { reply, state };
-}
-
-export interface Verdict {
-  /** success / failure：智能体明确给出的结论；unclear：没有按约定给出 */
-  verdict: "success" | "failure" | "unclear";
-  /** 去掉结论行后的总结 */
-  summary: string;
-}
-
-/** 从回复里取最后一条“发布结果：成功/失败”。没有就是 unclear，交给人确认，不猜。 */
-export function parseVerdict(reply: string): Verdict {
-  const lines = reply.trim().split("\n");
-  for (let i = lines.length - 1; i >= 0; i--) {
-    const m = lines[i].trim().match(/^[*_`>\s]*发布结果\s*[:：]\s*(成功|失败)(.*)$/);
-    if (!m) continue;
-    const summary = lines.filter((_, j) => j !== i).join("\n").trim();
-    return m[1] === "成功" ? { verdict: "success", summary } : { verdict: "failure", summary: `${summary}\n${m[2].replace(/^[（(:：\s]+|[）)\s]+$/g, "")}`.trim() };
-  }
-  return { verdict: "unclear", summary: reply.trim() };
 }

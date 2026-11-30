@@ -39,7 +39,7 @@ test("发布提示：指向 AGENTS.md，不猜发布方式", () => {
   assert.match(p, /abcdef12/);
   assert.match(p, /可以自行解决/);
   assert.match(p, /不可逆的数据删除\/覆盖/);
-  assert.match(p, /需要人工/);
+  assert.match(p, /只有人才能提供的信息/);
 });
 
 test("主分支已前进时，发布目标是当前 HEAD 而不是旧的合并提交", () => {
@@ -107,16 +107,4 @@ test("持续输出的发布可以超过单次等待时长，长时间没有输�
   const quiet = await runPublishInSession(d, id, "stall", 100);
   assert.equal(quiet.state, "silent");
   await d.cancel(id, { local: true });
-});
-
-test("发布结论：取最后一条“发布结果：成功/失败”，没有就是 unclear（不猜）", async () => {
-  const { parseVerdict } = await import("./publish-agent.ts");
-  assert.deepEqual(parseVerdict("已部署到 https://x\n发布结果：成功"), { verdict: "success", summary: "已部署到 https://x" });
-  const f = parseVerdict("构建失败\n发布结果：失败（wrangler 报错）");
-  assert.equal(f.verdict, "failure");
-  assert.match(f.summary, /wrangler 报错/);
-  assert.equal(parseVerdict("**发布结果：成功**").verdict, "success", "容忍加粗");
-  assert.equal(parseVerdict("发布结果：失败（旧的）\n后来重试了\n发布结果：成功").verdict, "success", "以最后一条为准");
-  assert.equal(parseVerdict("应该部署好了吧").verdict, "unclear");
-  assert.equal(parseVerdict("").verdict, "unclear");
 });
