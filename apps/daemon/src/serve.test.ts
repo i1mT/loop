@@ -285,9 +285,11 @@ for (const scenario of ["production", "preview-failed", "text-only", "cli"] as c
           assert.match(result.repair ?? "", /预览字号仍不正确/);
           break;
         case "text-only":
+          // 没有提交结论先自动重测，不立刻停下等人；反复没有结论的情形由 delivery.test.ts 覆盖。
           assert.equal(result.next, "preview_test");
           assert.equal(result.state.previewPassed, false);
-          assert.match(result.error ?? "", /没有调用工具/);
+          assert.equal((result.state as { unclearTests?: number }).unclearTests, 1);
+          assert.equal(result.error, undefined);
           break;
         case "cli":
           assert.equal(result.next, "production_review");
@@ -424,6 +426,64 @@ for (const mode of ["tool", "text"] as const) test(`技术方案由工具交接�
       assert.ok(outcome.endpoint.endsWith("/progress"));
       assert.equal(outcome.body.action, "blocked");
     }
+  } finally {
+    clearTimeout(timer);
+    server.close();
+    await once(server, "close");
+  }
+});
+
+test("交接前的检查命令弄脏了工作树：先让智能体处理一次，仍然没有交接才交给人", async () => {
+  const forge = new FakeForge();
+  const dataDir = tempDir("loopd-dirty-check-");
+  const repo = await forge.ensureCheckout({ githubRepo: "example/demo", dataDir });
+  writeFileSync(join(repo, "AGENTS.md"), "- 测试：`touch generated-by-check.txt`\n");
+  git(repo, "add", "AGENTS.md");
+  git(repo, "commit", "-m", "add test command");
+  git(repo, "push", "origin", "HEAD:main");
+  const controller = new AbortController();
+  const specs = { fake: FAKE_SPEC };
+  const daemon = new LoopDaemon({ dataDir, specs });
+  const sid = await daemon.start({ taskId: "dirty-check", repo, agent: "fake", prompt: "原会话", mainRef: "origin/main" });
+  await daemon.waitFor(sid);
+  await daemon.close();
+  let claimed = false;
+  let delivered = false;
+  let blocked: { action?: string; summary?: string } | undefined;
+  const server = createServer(async (req, res) => {
+    const chunks: Buffer[] = [];
+    for await (const part of req) chunks.push(Buffer.from(part));
+    let payload: unknown = { ok: true };
+    if (req.url === "/api/daemon/claim") {
+      payload = { claim: claimed ? null : { leaseId: "work-lease", task: {
+        id: "dirty-check", title: "继续开发", body: "示例", agent: "fake", githubRepo: "example/demo", repoPath: repo, mainRef: "main",
+        sessionId: sid, job: "work", round: 2, delivery: { stage: "running", state: {}, settings: null },
+      } } };
+      claimed = true;
+    } else if (req.url?.includes("/inbox?")) {
+      payload = { items: !delivered ? [{ id: 1, kind: "message", body: "fixture-progress:complete" }] : [] };
+    } else if (req.url?.endsWith("/ack")) {
+      delivered = true;
+    } else if (req.url?.endsWith("/progress")) {
+      blocked = JSON.parse(Buffer.concat(chunks).toString());
+      controller.abort();
+    }
+    res.writeHead(200, { "content-type": "application/json" });
+    res.end(JSON.stringify(payload));
+  });
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  const timer = setTimeout(() => controller.abort(), 15_000);
+  try {
+    const { port } = server.address() as { port: number };
+    await serve({ gateway: `http://127.0.0.1:${port}`, token: "fixture", daemonId: "fixture", dataDir, specs, forge, tickMs: 10, signal: controller.signal, log: () => {} });
+    const messages = new LoopDaemon({ dataDir, specs }).store.read(sid)
+      .flatMap((event) => event.kind === "message" && event.payload.role === "user" ? [event.payload.text] : []);
+    const first = messages.findIndex((text) => text.includes("交接前的测试或预览命令改动了工作树"));
+    assert.ok(first >= 0, "先把问题和当前改动发给智能体");
+    assert.match(messages[first], /generated-by-check\.txt/);
+    assert.equal(blocked?.action, "blocked", "智能体仍然没有交接时才请求人处理");
+    assert.equal(forge.prs.length, 0);
   } finally {
     clearTimeout(timer);
     server.close();

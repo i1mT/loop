@@ -10,7 +10,7 @@ import type { SessionEvent } from "@loop/core";
 
 const daemons: LoopDaemon[] = [];
 function newDaemon(dataDir: string): LoopDaemon {
-  const d = new LoopDaemon({ dataDir, specs: { fake: FAKE_SPEC } });
+  const d = new LoopDaemon({ dataDir, specs: { fake: FAKE_SPEC }, modelRetryDelaysMs: [] });
   daemons.push(d);
   return d;
 }
@@ -65,6 +65,69 @@ test("没有任何输出就 end_turn（模型报错被适配器吞掉）：标�
     (err.payload as { message: string }).message,
     /没有产生任何输出/,
   );
+});
+
+function retryingDaemon(delays = [5, 5, 5]): LoopDaemon {
+  const d = new LoopDaemon({ dataDir: tempDir("loopd-retry-"), specs: { fake: FAKE_SPEC }, modelRetryDelaysMs: delays });
+  daemons.push(d);
+  return d;
+}
+const retryNotes = (d: LoopDaemon, id: string) => d.store.read(id)
+  .filter((e) => e.kind === "error" && /自动重试/.test((e.payload as { message: string }).message));
+
+test("模型服务暂时出错：在原会话自动重试，恢复后照常结束，不进入失败", async () => {
+  const d = retryingDaemon();
+  const id = await d.start({ taskId: "e-transient", repo: makeRepo(), agent: "fake", prompt: "fixture-transient:2" });
+  const m = await d.waitFor(id);
+  assert.equal(m.state, "idle");
+  assert.equal(retryNotes(d, id).length, 2);
+  assert.match(texts(d.store.read(id)).join(""), /回显：fixture-transient:2/);
+});
+
+test("已经有输出后才出错：重试时让智能体接着做，不重复发原提示词", async () => {
+  const d = retryingDaemon();
+  const id = await d.start({ taskId: "e-transient-partial", repo: makeRepo(), agent: "fake", prompt: "fixture-transient-after-output:1" });
+  const m = await d.waitFor(id);
+  assert.equal(m.state, "idle");
+  assert.equal(retryNotes(d, id).length, 1);
+  assert.match(texts(d.store.read(id)).join(""), /从中断的地方继续/);
+});
+
+test("模型服务一直出错：用完重试次数才失败，并保留每次重试的记录", async () => {
+  const d = retryingDaemon();
+  const id = await d.start({ taskId: "e-transient-exhausted", repo: makeRepo(), agent: "fake", prompt: "fixture-transient:9" });
+  const m = await d.waitFor(id);
+  assert.equal(m.state, "failed");
+  assert.equal(retryNotes(d, id).length, 3);
+});
+
+test("凭证无效这类需要人处理的错误不重试，直接失败", async () => {
+  const d = retryingDaemon();
+  const id = await d.start({ taskId: "e-fatal", repo: makeRepo(), agent: "fake", prompt: "fixture-fatal" });
+  const m = await d.waitFor(id);
+  assert.equal(m.state, "failed");
+  assert.equal(retryNotes(d, id).length, 0);
+  assert.match((d.store.read(id).find((e) => e.kind === "error")!.payload as { message: string }).message, /invalid api key/);
+});
+
+test("没有任何输出就结束：先自动重试，仍然没有输出才失败", async () => {
+  const d = retryingDaemon([5, 5]);
+  const id = await d.start({ taskId: "e-silent-retry", repo: makeRepo(), agent: "fake", prompt: "silent" });
+  const m = await d.waitFor(id);
+  assert.equal(m.state, "failed");
+  assert.equal(retryNotes(d, id).length, 2);
+  assert.match((d.store.read(id).filter((e) => e.kind === "error").at(-1)!.payload as { message: string }).message, /没有产生任何输出/);
+});
+
+test("重试等待期间取消任务：停止重试，不再发起新请求", async () => {
+  const d = retryingDaemon([60_000]);
+  const id = await d.start({ taskId: "e-transient-cancel", repo: makeRepo(), agent: "fake", prompt: "fixture-transient:9" });
+  for (let i = 0; i < 100 && !retryNotes(d, id).length; i++) await new Promise((r) => setTimeout(r, 50));
+  assert.equal(retryNotes(d, id).length, 1);
+  await d.cancel(id);
+  const m = await d.waitFor(id, ["cancelled", "failed", "idle", "crashed"]);
+  assert.equal(m.state, "cancelled");
+  assert.equal(retryNotes(d, id).length, 1);
 });
 
 test("spec.autoApprove（opencode）：越界编辑也直接放行，不升级为 needs_you", async () => {

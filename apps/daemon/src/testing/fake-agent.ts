@@ -4,6 +4,8 @@
 //   sleep                     启动孙进程并长时间运行，直到被取消（孙进程 pid 写入 FAKE_PID_FILE）
 //   crash                     发出一条消息后直接退出（模拟崩溃）
 //   silent                    不输出任何内容就 end_turn（模拟被适配器吞掉的模型报错）
+//   fixture-transient:N       前 N 次提示抛出模型服务暂时错误（503），之后正常；fixture-transient-after-output:N 先输出一段再抛出
+//   fixture-fatal             抛出凭证无效错误（不应自动重试）
 //   其它                      回显
 import { execFileSync, spawn } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
@@ -17,6 +19,7 @@ import { PLAN_TOOL, PROGRESS_TOOL, PUBLISH_TOOL, REPORT_TOOL, type WorkReport, t
 
 const cwds = new Map<string, string>();
 const cancelled = new Set<string>();
+const transientSeen = new Map<string, number>();
 const servers = new Map<string, acp.LoadSessionRequest["mcpServers"]>();
 
 async function reportToLoop(sessionId: string, input: TestReport | WorkReport): Promise<void> {
@@ -58,6 +61,17 @@ async function ask(client: Client, sessionId: string, toolCall: Record<string, u
 
 async function runPrompt(sessionId: string, text: string, client: Client): Promise<{ stopReason: acp.StopReason }> {
   const cwd = cwds.get(sessionId) ?? process.cwd();
+
+  const transient = text.match(/fixture-transient(-after-output)?:(\d+)/);
+  if (transient) {
+    const seen = transientSeen.get(sessionId) ?? 0;
+    if (seen < Number(transient[2])) {
+      transientSeen.set(sessionId, seen + 1);
+      if (transient[1]) await say(client, sessionId, "先做了一部分");
+      throw acp.RequestError.internalError({}, "API Error: 503 service unavailable: no available channel. This is a server-side issue, usually temporary");
+    }
+  }
+  if (text.includes("fixture-fatal")) throw acp.RequestError.internalError({}, "API Error: 401 invalid api key");
 
   const progress = text.match(/fixture-progress:(blocked|resume|dirty|complete|text-only)/)?.[1];
   if (progress) {

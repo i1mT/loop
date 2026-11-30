@@ -11,6 +11,7 @@ import {
   type SessionMcpServers,
 } from "./acp/agent-conn.ts";
 import { openQuestionBridge } from "./human-questions/bridge.ts";
+import { isTransientModelError, MODEL_RETRY_CONTINUE_PROMPT, MODEL_RETRY_DELAYS_MS } from "./model-errors.ts";
 import { BUILTIN_SPECS } from "./agents.ts";
 import { clearProgress, progressTools } from "./delivery-tools/progress.ts";
 import { readProgress, readReport } from "./delivery-tools/result.ts";
@@ -66,6 +67,8 @@ interface Live {
 export interface DaemonOptions {
   dataDir: string;
   specs?: Record<string, AgentSpec>;
+  /** 模型服务暂时故障时自动重试的间隔（毫秒），默认 15 秒、1 分钟、3 分钟；空数组表示不重试。 */
+  modelRetryDelaysMs?: number[];
 }
 
 export interface StartInput {
@@ -92,10 +95,12 @@ export class LoopDaemon extends EventEmitter {
   private readonly specs: Record<string, AgentSpec>;
   private readonly live = new Map<string, Live>();
   private readonly dataDir: string;
+  private readonly modelRetryDelaysMs: number[];
 
   constructor(opts: DaemonOptions) {
     super();
     this.dataDir = opts.dataDir;
+    this.modelRetryDelaysMs = opts.modelRetryDelaysMs ?? MODEL_RETRY_DELAYS_MS;
     this.store = new SessionStore(opts.dataDir);
     this.specs = { ...BUILTIN_SPECS, ...(opts.specs ?? {}) };
   }
@@ -379,10 +384,36 @@ export class LoopDaemon extends EventEmitter {
     live.turnOutput = false;
     try {
       const instruction = live.allowQuestions && live.questionBridge?.instruction;
-      const stop = await live.conn.prompt(meta.externalId, instruction ? text + "\n\n" + instruction : text);
-      const reason = normalizeStop(stop, live.cancelRequested);
-      if (reason === "end_turn" && !live.turnOutput && !live.cancelRequested &&
-        !(reportDir ? readReport(reportDir) : meta.taskProgressDir && readProgress(meta.taskProgressDir))) {
+      const original = instruction ? text + "\n\n" + instruction : text;
+      const delays = this.modelRetryDelaysMs;
+      const handedOff = () => reportDir ? readReport(reportDir) : meta.taskProgressDir && readProgress(meta.taskProgressDir);
+      let stop: Awaited<ReturnType<typeof live.conn.prompt>>;
+      let reason: ReturnType<typeof normalizeStop>;
+      // 模型服务暂时出错（5xx、限流、网络中断）或没有任何输出就结束时，在原会话里等一会儿再试，用完次数才算失败。
+      for (let attempt = 0; ; attempt++) {
+        let problem: string;
+        try {
+          stop = await live.conn.prompt(meta.externalId, attempt > 0 && live.turnOutput ? MODEL_RETRY_CONTINUE_PROMPT : original);
+          reason = normalizeStop(stop, live.cancelRequested);
+          const silent = reason === "end_turn" && !live.turnOutput && !live.cancelRequested && !handedOff();
+          if (!silent || attempt >= delays.length) break;
+          problem = `智能体没有产生任何输出就结束了。${live.conn.stderrBuf.trim().slice(-200)}`;
+        } catch (e) {
+          await Promise.race([live.conn.exited, new Promise((r) => setTimeout(r, EXIT_SETTLE_MS))]);
+          if (live.closing || live.cancelRequested || !live.conn.isAlive) return;
+          if (attempt >= delays.length || !isTransientModelError((e as Error).message)) throw e;
+          problem = (e as Error).message;
+        }
+        this.store.append(id, {
+          kind: "error",
+          payload: {
+            message: `模型服务暂时不可用，${Math.round(delays[attempt] / 1000)} 秒后在原会话自动重试（第 ${attempt + 1}/${delays.length} 次）：${problem.split("\n")[0].slice(0, 240)}`,
+            fatal: false,
+          },
+        });
+        if (!await this.waitBeforeRetry(live, delays[attempt])) return;
+      }
+      if (reason === "end_turn" && !live.turnOutput && !live.cancelRequested && !handedOff()) {
         // 没有任何输出就正常结束：多半是模型调用失败被适配器吞掉（如凭证无效），不能当作“做完了”
         this.store.append(id, {
           kind: "error",
@@ -426,6 +457,16 @@ export class LoopDaemon extends EventEmitter {
     }
     if (!live.conn.isAlive) return;
     await this.finalize(id);
+  }
+
+  /** 重试前等待；等待期间被取消、关闭或进程退出时返回 false，由对应的处理逻辑收尾。 */
+  private async waitBeforeRetry(live: Live, ms: number): Promise<boolean> {
+    const end = Date.now() + ms;
+    const stopped = () => live.cancelRequested || live.closing || !live.conn.isAlive;
+    while (Date.now() < end && !stopped()) {
+      await new Promise((r) => setTimeout(r, Math.min(500, Math.max(end - Date.now(), 0))));
+    }
+    return !stopped();
   }
 
   /** 一轮结束后：计算文件级 diff（P-16），同步主分支（P-17 以 git 为准） */

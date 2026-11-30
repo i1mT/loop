@@ -201,3 +201,46 @@ test("外部合并进入生产部署，多任务能识别包含各自改动的�
   }
   assert.equal(forge.mergeCalls, 1, "只有外部操作执行了合并");
 });
+
+test("测试智能体没有提交结论：自动重测，反复没有结论才停下等人", async () => {
+  const forge = new DeploymentForge();
+  const githubRepo = "example/demo";
+  const dataDir = tempDir("loop-delivery-unclear-");
+  const repoDir = await forge.ensureCheckout({ githubRepo, dataDir });
+  git(repoDir, "push", "origin", "HEAD:dev");
+  await forge.fetch(repoDir);
+  const wt = await createWorktree({ repo: repoDir, dataDir, taskId: "unclear", mainRef: "origin/dev" });
+  writeFileSync(join(wt.path, "change.txt"), "change");
+  git(wt.path, "add", ".");
+  git(wt.path, "commit", "-m", "change");
+  git(wt.path, "push", "origin", "HEAD:dev");
+  await forge.fetch(repoDir);
+  const sha = forge.remoteHead("dev")!;
+  const env = { url: "https://example.com", username: "tester", password: "demo password", workflow: "deploy.yml" };
+  let reply: EnvironmentTestResult = { verdict: "unclear", output: "" };
+  let tests = 0;
+  const run = (state: DeliveryState) => advanceDelivery({
+    stage: "preview_test", state, settings: { preview: env, production: env }, forge, githubRepo, repoDir, wt, prNumber: 1, head: sha,
+    candidates: async () => [], reserveRetry: async () => "reserved", check: async () => {}, active: () => true,
+    test: async () => { tests++; return reply; },
+  });
+  let state: DeliveryState = { previewMerge: sha, previewSha: sha };
+  for (const count of [1, 2]) {
+    const step = await run(state);
+    assert.equal(step.error, undefined, "前两次没有结论时自动重测");
+    assert.equal(step.delay, true);
+    assert.equal(step.next, "preview_test");
+    assert.equal(step.state.unclearTests, count);
+    state = { ...state, ...step.state };
+  }
+  const stopped = await run(state);
+  assert.match(stopped.error ?? "", /没有调用工具提交测试结论/);
+  assert.equal(tests, 3);
+  reply = { verdict: "passed", output: "通过" };
+  const passed = await run(state);
+  assert.equal(passed.next, "production_review");
+  assert.equal(passed.state.unclearTests, 0, "有结论后清零，下一次不再受之前次数影响");
+  reply = { verdict: "blocked", output: "缺少测试账号" };
+  const blocked = await run({ ...state, unclearTests: 0 });
+  assert.equal(blocked.error, "缺少测试账号", "测试智能体明确报告被阻塞时仍然交给人");
+});

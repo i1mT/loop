@@ -42,6 +42,8 @@ export interface SessionMeta {
   analysisOnly?: boolean;
   taskProgressDir?: string;
   handoffReminderSent?: boolean;
+  /** 交接检查改动了工作树时，已经让智能体自己处理过一次 */
+  handoffCheckRetried?: boolean;
   humanQuestions?: boolean;
   humanQuestion?: { id: string; round: number };
   questionReply?: { inboxId: number; round: number; completed: boolean };

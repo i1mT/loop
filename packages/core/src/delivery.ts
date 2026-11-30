@@ -56,6 +56,8 @@ export interface DeliveryState {
   includedPreviewMerge?: string;
   repairCount?: number;
   repairReasons?: string[];
+  /** 测试智能体连续没有提交结论的次数，有结论后清零。 */
+  unclearTests?: number;
   recovery?: DeliveryRecovery[];
   previewSha?: string;
   previewRun?: DeploymentRun | null;

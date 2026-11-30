@@ -132,11 +132,19 @@ export async function advanceDelivery(ctx: DeliveryContext): Promise<DeliverySte
     if (!ctx.active()) throw new Error("任务租约已失效");
     const result = await ctx.test(environmentPrompt(preview, environment, sha));
     if (await moved()) return step(preview ? "preview_deploy" : "production_deploy", preview ? { previewResult: result.output } : { productionResult: result.output });
-    const data = preview ? { previewResult: result.output, previewPassed: result.verdict === "passed" } : { productionResult: result.output };
+    const reset = state.unclearTests ? { unclearTests: 0 } : {};
+    const data = preview
+      ? { previewResult: result.output, previewPassed: result.verdict === "passed", ...reset }
+      : { productionResult: result.output, ...reset };
     if (result.verdict === "failed") {
       return requestRepair(ctx, branch === "dev" ? "preview" : "production", sha, result.output, data);
     }
     if (result.verdict !== "passed") {
+      const unclear = state.unclearTests ?? 0;
+      // 测试智能体没有调用工具提交结论多半是这一轮没做完，直接再测一次；反复如此才需要人看会话。
+      if (result.verdict === "unclear" && unclear < MAX_UNCLEAR_TESTS) {
+        return step(stage, { ...data, unclearTests: unclear + 1 }, { delay: true });
+      }
       const reason = result.verdict === "unclear" ? "智能体没有调用工具提交测试结论。请查看会话后重试。" : result.output;
       return step(stage, data, { error: reason });
     }
@@ -243,6 +251,8 @@ async function observedProduction(ctx: DeliveryContext, previewMerge: string, pr
 
 const MAX_PIPELINE_RETRIES = 2;
 const MAX_IDENTICAL_REPAIRS = 3;
+/** 测试智能体没有提交结论时自动重测的次数，用完仍没有结论才交给人。 */
+const MAX_UNCLEAR_TESTS = 2;
 
 function requestRepair(ctx: DeliveryContext, environment: DeliveryRecovery["environment"], sha: string, reason: string, state: DeliveryState, runId?: string): DeliveryStep {
   const repairCount = ctx.state.repairCount ?? 0;

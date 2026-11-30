@@ -45,8 +45,8 @@ import {
 
 const PROMPT_PATH = new URL("../prompts/engineer.md", import.meta.url);
 const TEST_TIMEOUT_MS = 10 * 60_000;
-/** 运行中多久没有新事件就视为卡住，升级给人（毫秒） */
-const STALL_MS = 5 * 60_000;
+/** 运行中多久没有新事件就视为卡住，升级给人（毫秒）。长时间的构建或测试可能几分钟没有输出，所以不能太短。 */
+const STALL_MS = 30 * 60_000;
 /** 没有任何任务时的轮询间隔（毫秒） */
 export const IDLE_TICK_MS = 60_000;
 /** 会话都在空闲等人（审核、评论）时的间隔：必须明显小于租约 60 秒，才能按时续租约 */
@@ -497,7 +497,7 @@ export async function serve(opts: ServeOptions): Promise<(() => Promise<void>) |
               continue;
             }
             if (item.kind === "message") {
-              d.store.updateMeta(sid, { handoffReminderSent: undefined });
+              d.store.updateMeta(sid, { handoffReminderSent: undefined, handoffCheckRetried: undefined });
               a.reportedHead = null;
               a.republishRequested = false;
               a.retryAt = 0;
@@ -594,7 +594,7 @@ export async function serve(opts: ServeOptions): Promise<(() => Promise<void>) |
           });
         }
         if (currentHead(m.cwd) !== head || gitOut(m.cwd, ["status", "--porcelain"]).trim()) {
-          await blockWorkHandoff(ctx, sid, a, head, "交接检查改变了工作树，请检查改动后重新交接。");
+          await retryOrBlockHandoff(ctx, sid, a, m.cwd, head, "交接前的测试或预览命令改动了工作树。");
           continue;
         }
         try {
@@ -613,7 +613,7 @@ export async function serve(opts: ServeOptions): Promise<(() => Promise<void>) |
               log(`已创建 PR #${pub.pr.number}（${pub.pr.url}）`);
             a.pr = pub.pr;
             if (pub.head !== head || gitOut(m.cwd, ["status", "--porcelain"]).trim()) {
-              await blockWorkHandoff(ctx, sid, a, head, "交接过程中工作树发生了变化，请重新检查并提交开发交接。");
+              await retryOrBlockHandoff(ctx, sid, a, m.cwd, head, "推送分支的过程中工作树发生了变化。");
               continue;
             }
           } else {
@@ -841,6 +841,20 @@ async function handleTaskProgress(ctx: Ctx, sid: string, a: ActiveSession, cwd: 
   return true;
 }
 
+/** 交接检查弄脏了工作树这类智能体自己能处理的问题，先让它处理一次；同样的问题再出现才交给人。 */
+async function retryOrBlockHandoff(ctx: Ctx, sid: string, a: ActiveSession, cwd: string, head: string, problem: string) {
+  const { d } = ctx;
+  if (!d.store.getMeta(sid)?.handoffCheckRetried && d.canStartInboxTurn(sid)) {
+    d.store.updateMeta(sid, { handoffCheckRetried: true });
+    clearProgress(a.taskProgressDir);
+    a.republishRequested = false;
+    const changes = gitOut(cwd, ["status", "--porcelain"]).trim();
+    d.reply(sid, `${problem}请查看下面的改动：需要的提交，检查命令生成的无关文件删除或加入忽略，工作树干净后再交接。\n${tail(changes, 1500)}${progressInstruction(a.taskProgressDir)}`);
+    return;
+  }
+  await blockWorkHandoff(ctx, sid, a, head, `${problem}已经让智能体处理过一次，工作树仍有改动，请检查后回复智能体。`);
+}
+
 async function blockWorkHandoff(ctx: Ctx, sid: string, a: ActiveSession, head: string, summary: string) {
   const result = await ctx.gw.call("POST", `/api/daemon/tasks/${a.taskId}/progress`, {
     daemonId: ctx.daemonId, leaseId: a.leaseId, sessionId: sid, round: a.round, action: "blocked", summary,
@@ -980,7 +994,7 @@ async function handleTechnicalPlan(
           result.data.error ?? `保存方案失败（${result.status}）`,
         );
       clearProgress(a.taskProgressDir);
-      ctx.d.store.updateMeta(sid, { handoffReminderSent: undefined });
+      ctx.d.store.updateMeta(sid, { handoffReminderSent: undefined, handoffCheckRetried: undefined });
     } catch (e) {
       ctx.log(`任务 ${a.taskId} 技术方案尚未保存：${(e as Error).message}`);
       a.retryAt = Date.now() + 20000;
@@ -1181,7 +1195,7 @@ async function startOrReattach(ctx: Ctx, claim: Claim): Promise<void> {
         await forge.fetch(meta.repo);
         const branch = taskBranch(`${basename(meta.cwd)}-r${round}`);
         const head = await startNewRound(meta.cwd, t.mainRef, branch);
-        d.store.updateMeta(sid, { base: head, branch, round, handoffReminderSent: undefined, planResultPending: undefined });
+        d.store.updateMeta(sid, { base: head, branch, round, handoffReminderSent: undefined, handoffCheckRetried: undefined, planResultPending: undefined });
         meta.base = head;
         meta.branch = branch;
         forwarded = d.store.read(sid).reduce((m, e) => Math.max(m, e.seq), -1);
