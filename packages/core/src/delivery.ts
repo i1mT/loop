@@ -58,6 +58,8 @@ export interface DeliveryState {
   repairReasons?: string[];
   /** 测试智能体连续没有提交结论的次数，有结论后清零。 */
   unclearTests?: number;
+  /** 生产合并被托管平台拒绝、又没有检测到冲突时已重试的次数。 */
+  productionMergeRetries?: number;
   recovery?: DeliveryRecovery[];
   previewSha?: string;
   previewRun?: DeploymentRun | null;

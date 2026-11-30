@@ -171,7 +171,16 @@ export async function advanceDelivery(ctx: DeliveryContext): Promise<DeliverySte
       if (pr.state !== "MERGED") {
         await fetch();
         if (await ref(repoDir, "dev") !== state.productionApproval) return step("production_review", { productionApproval: null, release: null });
-        return step("production_review", { productionApproval: null }, { error: merged.output || "生产 PR/MR 尚未合并" });
+        // main 前进后与 dev 冲突：先把 main 合入 dev 并解决冲突。dev 变了，之前的确认不再对应当前提交，需要重新确认。
+        const synced = await syncMainIntoDev(ctx);
+        if (synced) {
+          return synced.error ? step("production_review", { productionApproval: null }, { error: synced.error })
+            : step("production_review", { productionApproval: null, release: null, productionMergeRetries: 0 });
+        }
+        // 没有冲突：托管平台可能还在计算能否合并，稍后再试几次，仍然失败才交给人。
+        const tries = state.productionMergeRetries ?? 0;
+        if (tries < MAX_MERGE_RETRIES) return step(stage, { productionMergeRetries: tries + 1 }, { delay: true });
+        return step("production_review", { productionApproval: null, productionMergeRetries: 0 }, { error: merged.output || "生产 PR/MR 尚未合并" });
       }
     }
     if (pr.state !== "MERGED" || !pr.mergeSha) return step("production_review", { productionApproval: null, release: null });
@@ -183,6 +192,9 @@ export async function advanceDelivery(ctx: DeliveryContext): Promise<DeliverySte
     return step(stage, { productionMerge: pr.mergeSha, release: { ...release, head, tasks } });
   }
 
+  // 发布 MR 有冲突时用户点了合并也会失败，所以在确认之前就先把 main 合入 dev。
+  const synced = await syncMainIntoDev(ctx);
+  if (synced) return synced;
   let pr: PrRef | null = await forge.findPr({ ...scope, head: "dev", base: "main" });
   const tasks = await included(ctx, dev);
   if (!pr && ctx.active()) {
@@ -194,6 +206,97 @@ export async function advanceDelivery(ctx: DeliveryContext): Promise<DeliverySte
     }
   }
   return step(stage, { release: pr ? { ...pr, head: dev, tasks } : null }, { delay: true });
+}
+
+/** 预演把 b 合入 a，不动任何工作树。返回冲突文件（空数组表示能自动合并），无法判断时返回 null。 */
+async function conflictingFiles(cwd: string, a: string, b: string): Promise<string[] | null> {
+  try {
+    await git(cwd, "merge-tree", "--write-tree", "--name-only", "--no-messages", a, b);
+    return [];
+  } catch (error) {
+    // 引用不存在等错误也是退出码 1，但没有文件列表，不能当成冲突。
+    const { code, stdout } = error as { code?: number; stdout?: string };
+    const files = (stdout ?? "").split("\n").slice(1).map((line) => line.trim()).filter(Boolean);
+    return code === 1 && files.length ? files : null;
+  }
+}
+
+function mainSyncPrompt(main: string, dev: string, files: string[], failure?: string) {
+  return [
+    `dev 要发布到 ${main}，但 ${main} 已经前进，和 dev 改了同一处，托管平台无法自动合并。需要先把 ${main} 合入 dev、解决冲突，再重新发布。`,
+    `当前工作目录已对齐到最新的 dev（${dev.slice(0, 8)}），并且已经执行了 git merge origin/${main}。冲突留在工作树里，涉及这些文件：\n${files.map((file) => `- ${file}`).join("\n")}`,
+    ...(failure ? [`上一次处理没有通过检查，请先解决：\n${failure}`] : []),
+    [
+      "要求：",
+      "1. 逐个解决冲突，保留两边有效的改动，不要简单选一边丢掉另一边。不要 rebase、reset，也不要新开分支。",
+      "2. 按项目 AGENTS.md 的约定验证，至少运行项目的测试命令。",
+      `3. 用 git add 标记已解决，再 git commit --no-edit 完成这次合并提交。不要推送，推送由 Loop 完成。`,
+      "4. 提交结论：passed 表示冲突已解决、已提交并且验证通过；failed 表示解决后验证没有通过，写明原因；blocked 只用于确实缺少只有人才能给的信息，例如两边的业务规则互相矛盾。",
+    ].join("\n"),
+  ].join("\n\n");
+}
+
+/** 合并没有完成时返回原因，完成了返回 undefined。 */
+async function unfinishedSync(wtPath: string, dev: string, main: string): Promise<string | undefined> {
+  const unmerged = (await git(wtPath, "diff", "--name-only", "--diff-filter=U")).split("\n").map((line) => line.trim()).filter(Boolean);
+  if (unmerged.length) return `这些文件的冲突还没有解决：${unmerged.join("、")}`;
+  if ((await git(wtPath, "status", "--porcelain")).trim()) return "工作树还有未提交的改动，请把合并结果提交。";
+  if (!await contains(wtPath, main, "HEAD")) return `HEAD 还不包含 ${main}，请完成 git merge origin/${main} 的合并提交。`;
+  const markers = (await git(wtPath, "diff", "--check", dev, "HEAD").catch((error: { stdout?: string }) => error.stdout ?? ""))
+    .split("\n").filter((line) => /leftover conflict marker/.test(line));
+  if (markers.length) return `合并结果里还留着冲突标记：\n${markers.slice(0, 5).join("\n")}`;
+}
+
+/**
+ * dev 要合入 main 但两边冲突时，把 main 合入 dev 并推送：能自动合并的由托管平台处理，不动 dev。
+ * 冲突由原会话解决，随后跑项目测试再推送。同一时刻 dev 被别人推进会重新开始。
+ * 返回 undefined 表示没有冲突要处理；否则返回应当上报的步骤（成功是稍后继续，用尽次数是交给人）。
+ */
+async function syncMainIntoDev(ctx: DeliveryContext): Promise<DeliveryStep | undefined> {
+  const { forge, repoDir, wt, stage } = ctx;
+  await forge.fetch(repoDir);
+  const firstDev = await ref(repoDir, "dev");
+  const firstMain = await ref(repoDir, "main");
+  if (await contains(repoDir, firstMain, firstDev)) return;
+  if (!(await conflictingFiles(repoDir, firstDev, firstMain))?.length) return;
+
+  let failure: string | undefined;
+  for (let attempt = 0; attempt < MAX_MAIN_SYNC_ATTEMPTS; attempt++) {
+    if (!ctx.active()) throw new Error("任务租约已失效");
+    await forge.fetch(repoDir);
+    const dev = await ref(repoDir, "dev");
+    const main = await ref(repoDir, "main");
+    await git(wt.path, "merge", "--abort").catch(() => undefined);
+    await git(wt.path, "reset", "--hard", dev);
+    let files: string[] = [];
+    try {
+      await git(wt.path, "merge", "--no-edit", main);
+    } catch {
+      files = (await git(wt.path, "diff", "--name-only", "--diff-filter=U")).split("\n").map((line) => line.trim()).filter(Boolean);
+      if (!files.length) throw new Error(`把 ${main} 合入 dev 失败，工作树里没有可处理的冲突。`);
+    }
+    if (files.length) {
+      const result = await ctx.test(mainSyncPrompt("main", dev, files, failure));
+      if (!ctx.active()) throw new Error("任务租约已失效");
+      if (result.verdict === "blocked") return { next: stage, state: {}, error: `把 main 合入 dev 需要人工判断：${result.output}` };
+      failure = result.verdict === "failed" ? `智能体报告验证没有通过：${result.output}` : await unfinishedSync(wt.path, dev, main);
+      if (failure) continue;
+    }
+    try {
+      await ctx.check();
+    } catch (error) {
+      failure = (error as Error).message;
+      continue;
+    }
+    try {
+      await git(wt.path, "push", "origin", "HEAD:refs/heads/dev");
+    } catch (error) {
+      failure = `推送 dev 失败，可能 dev 刚被别人更新：${(error as Error).message.split("\n")[0]}`;
+      continue;
+    }
+    return { next: stage, state: {}, delay: true };
+  }
+  return { next: stage, state: {}, error: `把 main 合入 dev 并解决冲突，处理 ${MAX_MAIN_SYNC_ATTEMPTS} 次仍未完成。${failure ? `\n${failure}` : ""}` };
 }
 
 async function coveringDeployment(ctx: DeliveryContext, query: Omit<PipelineQuery, "sha">, required: string, latest: string, exclude?: string) {
@@ -253,6 +356,10 @@ const MAX_PIPELINE_RETRIES = 2;
 const MAX_IDENTICAL_REPAIRS = 3;
 /** 测试智能体没有提交结论时自动重测的次数，用完仍没有结论才交给人。 */
 const MAX_UNCLEAR_TESTS = 2;
+/** main 前进后与 dev 冲突时，把 main 合入 dev 的处理次数，用完仍没有完成才交给人。 */
+const MAX_MAIN_SYNC_ATTEMPTS = 3;
+/** 托管平台拒绝合并但没有检测到冲突时（例如仍在计算能否合并）再试几次，仍然失败才交给人。 */
+const MAX_MERGE_RETRIES = 3;
 
 function requestRepair(ctx: DeliveryContext, environment: DeliveryRecovery["environment"], sha: string, reason: string, state: DeliveryState, runId?: string): DeliveryStep {
   const repairCount = ctx.state.repairCount ?? 0;

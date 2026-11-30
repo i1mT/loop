@@ -244,3 +244,149 @@ test("测试智能体没有提交结论：自动重测，反复没有结论才�
   const blocked = await run({ ...state, unclearTests: 0 });
   assert.equal(blocked.error, "缺少测试账号", "测试智能体明确报告被阻塞时仍然交给人");
 });
+
+// ---- main 前进后与 dev 冲突：先把 main 合入 dev、解决冲突，再重新发布 ----
+
+async function syncFixture(options: { conflict: boolean } = { conflict: true }) {
+  const forge = new DeploymentForge();
+  const githubRepo = "example/demo";
+  const dataDir = tempDir("loop-delivery-sync-");
+  const repoDir = await forge.ensureCheckout({ githubRepo, dataDir });
+  const wt = await createWorktree({ repo: repoDir, dataDir, taskId: "sync", mainRef: "origin/main" });
+  writeFileSync(join(wt.path, "shared.txt"), "dev line\n");
+  git(wt.path, "add", ".");
+  git(wt.path, "commit", "-m", "dev change");
+  git(wt.path, "push", "origin", "HEAD:dev");
+  const prompts: string[] = [];
+  const env = { url: "https://example.com", username: "tester", password: "demo password", workflow: "deploy.yml" };
+  let resolver: (prompt: string) => Promise<EnvironmentTestResult> = async () => ({ verdict: "blocked", output: "没有设置处理方式" });
+  const advance = (stage: DeliveryStage, state: DeliveryState) => advanceDelivery({
+    stage, state, settings: { preview: env, production: env }, forge, githubRepo, repoDir, wt, prNumber: 1, head: null,
+    candidates: async () => [], reserveRetry: async () => "reserved", check: async () => {}, active: () => true,
+    test: async (prompt) => { prompts.push(prompt); return resolver(prompt); },
+  });
+  const resolveByHand: () => Promise<EnvironmentTestResult> = async () => {
+    writeFileSync(join(wt.path, "shared.txt"), "dev line\nmain line\n");
+    git(wt.path, "add", "shared.txt");
+    git(wt.path, "commit", "--no-edit");
+    return { verdict: "passed", output: "已合并两边的改动，测试通过" };
+  };
+  const advanceMain = () => forge.advanceMain(options.conflict ? "shared.txt" : "other.txt", "main line\n");
+  const isAncestor = (ancestor: string, of: string) => { try { git(repoDir, "merge-base", "--is-ancestor", ancestor, of); return true; } catch { return false; } };
+  return { forge, repoDir, wt, prompts, advance, advanceMain, resolveByHand, isAncestor, setResolver: (next: typeof resolver) => { resolver = next; } };
+}
+
+test("发布 MR 与 main 冲突：确认之前就把 main 合入 dev，由原会话解决冲突并推送", async () => {
+  const f = await syncFixture();
+  const main = f.advanceMain();
+  await f.forge.fetch(f.repoDir);
+  const devBefore = f.forge.remoteHead("dev")!;
+  f.setResolver(f.resolveByHand);
+  const step = await f.advance("production_review", { previewMerge: devBefore });
+  assert.equal(step.error, undefined);
+  assert.equal(step.delay, true);
+  const devAfter = f.forge.remoteHead("dev")!;
+  assert.notEqual(devAfter, devBefore);
+  await f.forge.fetch(f.repoDir);
+  assert.equal(f.isAncestor(main, devAfter), true, "dev 带上了 main 的历史，之后不会再冲突");
+  assert.equal(git(f.repoDir, "show", `${devAfter}:shared.txt`), "dev line\nmain line\n");
+  assert.equal(f.prompts.length, 1);
+  assert.match(f.prompts[0], /shared\.txt/);
+  assert.match(f.prompts[0], /git commit --no-edit/);
+  const next = await f.advance("production_review", { previewMerge: devAfter });
+  assert.equal(next.error, undefined);
+  assert.equal(next.state.release?.number, 1, "冲突解决后才创建发布 MR");
+  assert.equal(f.prompts.length, 1, "没有冲突就不再打扰智能体");
+});
+
+test("用户确认后合并才发现冲突：合入 main 解决冲突，dev 变了所以要重新确认", async () => {
+  const f = await syncFixture();
+  const devHead = f.forge.remoteHead("dev")!;
+  const created = await f.advance("production_review", { previewMerge: devHead });
+  const release = created.state.release!;
+  assert.equal(release.head, devHead);
+  const main = f.advanceMain();
+  f.setResolver(f.resolveByHand);
+  const step = await f.advance("production_deploy", { previewMerge: devHead, release, productionApproval: devHead });
+  assert.equal(step.next, "production_review");
+  assert.equal(step.error, undefined);
+  assert.equal(step.state.productionApproval, null);
+  assert.equal(f.prompts.length, 1);
+  await f.forge.fetch(f.repoDir);
+  assert.equal(f.isAncestor(main, f.forge.remoteHead("dev")!), true);
+});
+
+test("main 前进但能自动合并：不动 dev，也不打扰智能体", async () => {
+  const f = await syncFixture({ conflict: false });
+  f.advanceMain();
+  await f.forge.fetch(f.repoDir);
+  const devBefore = f.forge.remoteHead("dev")!;
+  const step = await f.advance("production_review", { previewMerge: devBefore });
+  assert.equal(step.state.release?.number, 1);
+  assert.equal(f.prompts.length, 0);
+  assert.equal(f.forge.remoteHead("dev"), devBefore);
+});
+
+test("冲突没有解决干净：带着原因再让智能体处理，用尽次数才交给人，dev 保持不变", async () => {
+  const f = await syncFixture();
+  f.advanceMain();
+  await f.forge.fetch(f.repoDir);
+  const devBefore = f.forge.remoteHead("dev")!;
+  f.setResolver(async () => ({ verdict: "passed", output: "我觉得解决了" }));
+  const step = await f.advance("production_review", { previewMerge: devBefore });
+  assert.match(step.error ?? "", /处理 3 次仍未完成/);
+  assert.match(step.error ?? "", /冲突还没有解决：shared\.txt/);
+  assert.equal(f.prompts.length, 3);
+  assert.match(f.prompts[1], /上一次处理没有通过检查/);
+  assert.equal(f.forge.remoteHead("dev"), devBefore, "没有完成的合并不能推到 dev");
+});
+
+test("第一次验证没通过、第二次解决：自动继续", async () => {
+  const f = await syncFixture();
+  f.advanceMain();
+  await f.forge.fetch(f.repoDir);
+  let calls = 0;
+  f.setResolver(async (prompt) => {
+    calls++;
+    if (calls === 1) return { verdict: "failed", output: "单元测试 2 项失败" };
+    assert.match(prompt, /单元测试 2 项失败/);
+    return f.resolveByHand();
+  });
+  const step = await f.advance("production_review", { previewMerge: f.forge.remoteHead("dev")! });
+  assert.equal(step.error, undefined);
+  assert.equal(calls, 2);
+});
+
+test("智能体判断需要人决定（两边规则互相矛盾）：停下并说明原因", async () => {
+  const f = await syncFixture();
+  f.advanceMain();
+  await f.forge.fetch(f.repoDir);
+  const devBefore = f.forge.remoteHead("dev")!;
+  f.setResolver(async () => ({ verdict: "blocked", output: "两边对同一字段的取值规则互相矛盾" }));
+  const step = await f.advance("production_review", { previewMerge: devBefore });
+  assert.match(step.error ?? "", /需要人工判断：两边对同一字段的取值规则互相矛盾/);
+  assert.equal(f.prompts.length, 1);
+  assert.equal(f.forge.remoteHead("dev"), devBefore);
+});
+
+test("托管平台拒绝合并但没有冲突：先重试几次，仍然失败才交给人", async () => {
+  const f = await syncFixture({ conflict: false });
+  const devHead = f.forge.remoteHead("dev")!;
+  const created = await f.advance("production_review", { previewMerge: devHead });
+  const release = created.state.release!;
+  f.forge.mergePr = async () => ({ ok: false, output: "GitLab 操作失败（HTTP 422）：Branch cannot be merged" });
+  let state: DeliveryState = { previewMerge: devHead, release, productionApproval: devHead };
+  for (const tries of [1, 2, 3]) {
+    const step = await f.advance("production_deploy", state);
+    assert.equal(step.next, "production_deploy");
+    assert.equal(step.error, undefined);
+    assert.equal(step.delay, true);
+    assert.equal(step.state.productionMergeRetries, tries);
+    state = { ...state, ...step.state };
+  }
+  const stopped = await f.advance("production_deploy", state);
+  assert.equal(stopped.next, "production_review");
+  assert.match(stopped.error ?? "", /Branch cannot be merged/);
+  assert.equal(stopped.state.productionMergeRetries, 0);
+  assert.equal(f.prompts.length, 0);
+});
