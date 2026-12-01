@@ -1592,7 +1592,11 @@ async function deliver(
   try {
     if (item.kind === "decision") {
       if (item.requestId) d.answer(sid, item.requestId, item.optionId!);
-      else await d.resolveNeedsYou(sid, item.optionId!);
+      else {
+        // resolveNeedsYou 需要会话是 live 的；重启后会话可能没有恢复，先确保它运行起来。
+        if (!d.isLive(sid)) await d.resume(sid);
+        await d.resolveNeedsYou(sid, item.optionId!);
+      }
     } else {
       if (!d.isLive(sid)) await d.resume(sid);
       if (!d.canStartInboxTurn(sid)) return false;
