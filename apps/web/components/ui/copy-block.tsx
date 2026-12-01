@@ -5,11 +5,11 @@ import { Button } from "./button.tsx";
 
 /** 代码或文本块，右上角一键复制 */
 /** copy：复制的内容，默认就是显示的 text（显示做了遮盖时用它指定真实内容） */
-export function CopyBlock({ text, className = "", copy }: { text: string; className?: string; copy?: string }) {
+export function CopyBlock({ text, className = "", copy, prominent = false }: { text: string; className?: string; copy?: string; prominent?: boolean }) {
   const [done, setDone] = useState(false);
   return (
     <div className="relative">
-      <pre className={`num overflow-x-auto whitespace-pre-wrap break-all rounded-control bg-sunken p-3 pr-11 text-xs leading-relaxed ${className}`}>{text}</pre>
+      <pre className={`overflow-x-auto whitespace-pre-wrap break-all rounded-control bg-sunken pr-12 text-left ${prominent ? "p-5 text-base leading-relaxed text-ink" : "num p-3 text-xs leading-relaxed"} ${className}`}>{text}</pre>
       <Button
         size="sm"
         variant="ghost"
