@@ -2,7 +2,7 @@
 // 把已经聊好的方案交给 Loop。先看本地有没有写了一半的代码，再上传图片、创建任务。
 import { createHash } from "node:crypto";
 import { execFile, execFileSync, spawnSync } from "node:child_process";
-import { appendFileSync, chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { appendFileSync, chmodSync, existsSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
 import { homedir, hostname } from "node:os";
 import { basename, extname, isAbsolute, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -585,7 +585,16 @@ async function main() {
   throw new Error("用法：login | machines | machine install | machine config | project create | inspect | prepare | upload | create");
 }
 
-const calledDirectly = process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url);
+// 路径里有符号链接时（如 macOS 的 /tmp、/var）argv[1] 和模块真实路径不同，两边都取真实路径再比。
+function isMain() {
+  if (!process.argv[1]) return false;
+  try {
+    return realpathSync(process.argv[1]) === realpathSync(fileURLToPath(import.meta.url));
+  } catch {
+    return resolve(process.argv[1]) === fileURLToPath(import.meta.url);
+  }
+}
+const calledDirectly = isMain();
 if (calledDirectly) {
   main().catch((error) => {
     process.stderr.write(`${error.message}\n`);

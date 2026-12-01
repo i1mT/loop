@@ -131,3 +131,20 @@ test("密钥文件一旦被跟踪就拒绝创建", async () => {
   git(dir, "commit", "-q", "-m", "leak");
   await assert.rejects(createTask(dir, { title: "登录", body: "方案", ignorePushed: true }, fakeFetch([])), /已经被 Git 跟踪/);
 });
+
+test("通过符号链接的路径运行脚本也能执行，不会静默什么都不做", async () => {
+  const { mkdtempSync, symlinkSync, rmSync, realpathSync } = await import("node:fs");
+  const { tmpdir } = await import("node:os");
+  const { join } = await import("node:path");
+  const { spawnSync } = await import("node:child_process");
+  const dir = mkdtempSync(join(tmpdir(), "loop-skill-link-"));
+  try {
+    const link = join(dir, "link");
+    symlinkSync(join(realpathSync(new URL("..", import.meta.url).pathname)), link);
+    const result = spawnSync(process.execPath, [join(link, "scripts/loop.mjs")], { encoding: "utf8" });
+    assert.equal(result.status, 1, "没有子命令时必须报用法并以非零退出");
+    assert.match(result.stderr, /用法：login/);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
