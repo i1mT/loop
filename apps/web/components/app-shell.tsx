@@ -1,7 +1,7 @@
 "use client";
 import { Sheet, SheetDescription, SheetPopup, SheetTitle, SheetTrigger } from "@/components/coss/overlays/sheet";
 import clsx from "clsx";
-import { Cloud, HardDrive, ListChecks, FolderGit2, LayoutDashboard, LogOut, Menu, MonitorSmartphone, Plus, Settings } from "lucide-react";
+import { Bot, Cloud, HardDrive, ListChecks, FolderGit2, LayoutDashboard, LogOut, Menu, MonitorSmartphone, Plus, Settings } from "lucide-react";
 import Link from "next/link";
 import { usePathname } from "next/navigation";
 import { useState, type FormEvent, type ReactNode } from "react";
@@ -32,6 +32,7 @@ const NAV = [
   { href: "/", label: "任务", icon: ListChecks },
   { href: "/projects", label: "项目", icon: FolderGit2 },
   { href: "/machines", label: "机器", icon: MonitorSmartphone },
+  { href: "/skill", label: "Skill", icon: Bot },
   { href: "/settings", label: "设置", icon: Settings },
 ];
 
