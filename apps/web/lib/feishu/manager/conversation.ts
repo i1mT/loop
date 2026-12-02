@@ -140,10 +140,11 @@ async function executeCommand(input: TurnInput, scope: ManagerScope, command: Ma
       const results = [];
       const existing: { taskId: string; round: number }[] = [];
       const linked = command.tasks.some(task => task.after?.length);
+      const evidence = await quotedEvidence(input);
       for (const [i, task] of command.tasks.entries()) {
         const dependencies = (task.after ?? []).map(index => existing[index]);
         if (dependencies.some(dep => !dep)) return { reply: "前置任务未建成，后续工作未分派。\n" + results.join("\n") };
-        const result = await submitFeedback({ projectId: task.projectId, title: task.title, body: task.body, agent: task.agent,
+        const result = await submitFeedback({ projectId: task.projectId, title: task.title, body: withEvidence(task.body, evidence), agent: task.agent,
           dependencies, mergeable: !linked, actorId: userId, source: "feishu", sourceRef: { bindingId: binding.id, messageId, chatId, userId }, idempotencyKey: "manager:" + job.id + ":" + i });
         await db.prepare("INSERT INTO feedback_subscriptions(feedback_id,binding_id,chat_id,message_id,chat_type) VALUES(?,?,?,?,?) ON CONFLICT DO NOTHING")
           .bind(result.feedback.id, binding.id, chatId, messageId, group ? "group" : "p2p").run();
@@ -189,6 +190,39 @@ async function executeCommand(input: TurnInput, scope: ManagerScope, command: Ma
   }
 }
 
+/** 任务正文总长度的上限，与网页编辑任务时一致。依据按剩余空间裁剪，需求说明永远完整保留。 */
+const TASK_BODY_LIMIT = 20000;
+const EVIDENCE_HEADING = "\n\n## 依据：用户引用的原文\n以下是创建任务时用户引用的内容，需求以上面的说明为准，这里是分析和证据。\n\n";
+const EVIDENCE_CLIPPED = "\n…（原文过长，后面的部分已省略，可回到飞书对话查看）";
+
+/**
+ * 用户引用一条消息说「根据这个回答创建任务」时，被引用的原文必须随任务一起交给执行的 agent。
+ * 不能指望模型把它抄进正文：它倾向于概括成「根据上一轮分析」，结论本身就丢了。
+ * 返回被引用的原文；没有引用时返回 undefined。
+ */
+async function quotedEvidence(input: TurnInput): Promise<string | undefined> {
+  const material = input.material?.trim();
+  if (material) return material;
+  if (!input.parentId) return;
+  // 飞书读不到引用内容时，回退到 Loop 自己保存的项目 agent 答复（回复的飞书消息号对得上）。
+  const row = await input.db.prepare(`SELECT i.answer FROM feishu_project_inquiries i
+    JOIN feishu_manager_turns t ON t.id=i.turn_id
+    JOIN feishu_jobs j ON j.dedupe_key='project-inquiry:'||i.turn_id AND j.binding_id=t.binding_id
+    WHERE t.binding_id=? AND t.chat_id=? AND j.remote_message_id=? AND i.answer IS NOT NULL`)
+    .bind(input.binding.id, input.chatId, input.parentId).first<{ answer: string }>();
+  return row?.answer?.trim() || undefined;
+}
+
+export function withEvidence(body: string, evidence: string | undefined): string {
+  if (!evidence) return body;
+  // 模型已经把原文完整放进正文时不重复附。
+  if (body.includes(evidence.slice(0, 200)) && body.length >= evidence.length) return body;
+  const room = TASK_BODY_LIMIT - body.length - EVIDENCE_HEADING.length;
+  if (room <= EVIDENCE_CLIPPED.length) return body;
+  const clipped = evidence.length > room ? evidence.slice(0, room - EVIDENCE_CLIPPED.length) + EVIDENCE_CLIPPED : evidence;
+  return body + EVIDENCE_HEADING + clipped;
+}
+
 export async function managerTurn(input: TurnInput): Promise<void> {
   const { db, binding, job, userId, chatId, messageId, group, text } = input;
   const scope: ManagerScope = { spaceId: binding.space_id, userId, group, projectId: input.projectId };
@@ -229,9 +263,9 @@ export async function managerTurn(input: TurnInput): Promise<void> {
         LEFT JOIN space_machines sm ON sm.space_id=p.space_id AND sm.machine_id=m.id
         WHERE p.space_id=? AND ma.acp=1 AND ma.installed=1 AND (sm.shared=1 OR (NOT ? AND m.owner_user_id=?))`)
         .bind(scope.spaceId, group, userId).all<{ kind: string }>()).results.map(agent => agent.kind);
-      command = await understandManagerMessage({ currentMessage: text, quotedMaterial: referenced ? undefined : input.material, projects, agents,
+      command = await understandManagerMessage({ currentMessage: text, quotedMaterial: input.material, projects, agents,
         tasks: tasks.map(task => ({ id: task.id, summary: taskLine(task), round: task.round, productionSha: task.productionSha })),
-        history: previous.slice(0, 6).reverse().map(turn => ({ user: turn.message.slice(0, 2000), loop: turn.reply.slice(0, 2500), projectId: turn.projectId })),
+        history: previous.slice(0, 6).reverse().map(turn => ({ user: turn.message.slice(0, 2000), loop: turn.reply.slice(0, 6000), projectId: turn.projectId })),
       });
     }
     if (command && !saved?.command) await db.prepare("UPDATE feishu_manager_turns SET command=?::jsonb WHERE id=?").bind(JSON.stringify(command), job.id).run();

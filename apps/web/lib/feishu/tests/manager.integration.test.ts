@@ -50,8 +50,16 @@ test("飞书经理消费原会话选项题，并逐项拒绝已变化的审核",
   ];
   let denyTypingReaction = false;
   const calls: { url: string; method: string; body: { content?: string; uuid?: string } }[] = [];
+  // 被引用消息的内容：测试里按消息号设置。没设置的消息读取会失败，对应飞书拒绝读取的情形。
+  const quoted = new Map<string, string>();
   const fetchImpl: typeof fetch = async (url, init) => {
     if (String(url).includes("/auth/")) return Response.json({ code: 0, tenant_access_token: "example-token" });
+    const read = String(url).match(/\/im\/v1\/messages\/([^/?]+)$/);
+    if (read && (init?.method ?? "GET") === "GET") {
+      const text = quoted.get(decodeURIComponent(read[1]));
+      return text === undefined ? Response.json({ code: 230002 }, { status: 400 })
+        : Response.json({ code: 0, data: { items: [{ msg_type: "text", body: { content: JSON.stringify({ text }) } }] } });
+    }
     const body = JSON.parse(String(init?.body));
     calls.push({ url: String(url), method: init?.method ?? "GET", body });
     if (denyTypingReaction && String(url).endsWith("/reactions")) return Response.json({ code: 99991672 });
@@ -238,6 +246,29 @@ test("飞书经理消费原会话选项题，并逐项拒绝已变化的审核",
       await send("unsupported", "没说哪个项目的问题");
       assert.ok(calls.some(call => call.url.endsWith("/unsupported/reply")));
       assert.ok(!calls.some(call => call.url.endsWith("/unsupported/reply") && call.body.content?.includes("模型生成的项目结论")));
+      // 引用项目 agent 的长答复说「根据这个回答创建任务」：原文必须随任务交给执行的 agent，而不是被模型概括成一句。
+      const analysis = "## 一、数据是不是过时\nbackend/app/overview.py:28-72 里近 14 天的统计口径是全平台。\n\n## 二、图表\nweb/src/routes/_workspace/overview.tsx:7 直接从 recharts 导入，第 40 行手写内联 contentStyle。\n" + "补充证据。".repeat(300);
+      const taskBodyOf = async (title: string) => (await db.prepare("SELECT body FROM tasks WHERE project_id=? AND title=?").bind(project.id, title).first<{ body: string }>())?.body ?? "";
+      quoted.set(inquiryReplyId.remote_message_id, "Orders · 项目 agent\n\n" + analysis);
+      modelReply = { intent: "create", tasks: [{ projectId: project.id, title: "总览页对齐图表规范", body: "根据项目 agent 上一轮的分析，把总览图表改成项目自己的封装。" }] };
+      await send("evidence-read", "根据这个回答，创建一个任务，去做", inquiryReplyId.remote_message_id);
+      const readBody = await taskBodyOf("总览页对齐图表规范");
+      assert.ok(readBody.startsWith("根据项目 agent 上一轮的分析"), "模型写的需求说明在前");
+      assert.ok(readBody.includes("overview.tsx:7 直接从 recharts 导入"), "引用的原文进了任务正文");
+      assert.ok(readBody.length > analysis.length, "附的是完整原文，不是摘要");
+
+      // 飞书读不到被引用消息时，回退到 Loop 自己保存的项目 agent 答复。
+      quoted.delete(inquiryReplyId.remote_message_id);
+      modelReply = { intent: "create", tasks: [{ projectId: project.id, title: "回退读取依据", body: "按项目 agent 的结论处理 CSV 列。" }] };
+      await send("evidence-fallback", "根据这个回答，创建一个任务，去做", inquiryReplyId.remote_message_id);
+      const fallbackBody = await taskBodyOf("回退读取依据");
+      assert.ok(fallbackBody.includes("src/export.ts:24 定义了 CSV 列。"), "读不到引用时用 Loop 保存的答复");
+
+      // 没有引用时不凭空附任何东西。
+      modelReply = { intent: "create", tasks: [{ projectId: project.id, title: "没有引用的任务", body: "只有这一句。" }] };
+      await send("evidence-none", "创建一个任务，只有这一句");
+      assert.equal(await taskBodyOf("没有引用的任务"), "只有这一句。");
+
       modelReply = { intent: "create", tasks: [
         { projectId: project.id, title: "整理报表接口", body: "保证旧接口兼容" },
         { projectId: nextProject.id, title: "接入报表界面", body: "等待报表接口发布", after: [0] },
