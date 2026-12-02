@@ -6,6 +6,8 @@
 //   silent                    不输出任何内容就 end_turn（模拟被适配器吞掉的模型报错）
 //   fixture-transient:N       前 N 次提示抛出模型服务暂时错误（503），之后正常；fixture-transient-after-output:N 先输出一段再抛出
 //   fixture-fatal             抛出凭证无效错误（不应自动重试）
+//   fixture-slow-inquiry:N    每 100ms 输出一段文字，共 N 段后结束（模拟一直在工作的长调查）
+//   fixture-silent-inquiry    不输出任何内容，直到被取消（模拟卡死）
 //   其它                      回显
 import { execFileSync, spawn } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
@@ -84,6 +86,23 @@ async function runPrompt(sessionId: string, text: string, client: Client): Promi
       const action = progress === "complete" ? "development_complete" : progress === "blocked" ? "blocked" : "resume_production";
       await reportToLoop(sessionId, { action, summary: "独立测试任务的说明" });
       if (progress !== "complete") await say(client, sessionId, "已提交任务推进请求。");
+    }
+    return { stopReason: "end_turn" };
+  }
+
+  const slow = text.match(/fixture-slow-inquiry:(\d+)/);
+  if (slow) {
+    for (let i = 1; i <= Number(slow[1]); i++) {
+      if (cancelled.has(sessionId)) { cancelled.delete(sessionId); return { stopReason: "cancelled" }; }
+      await say(client, sessionId, `第${i}段发现。`);
+      await sleep(100);
+    }
+    return { stopReason: "end_turn" };
+  }
+  if (text.includes("fixture-silent-inquiry")) {
+    for (let i = 0; i < 400; i++) {
+      if (cancelled.has(sessionId)) { cancelled.delete(sessionId); return { stopReason: "cancelled" }; }
+      await sleep(50);
     }
     return { stopReason: "end_turn" };
   }

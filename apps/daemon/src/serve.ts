@@ -433,10 +433,17 @@ export async function serve(opts: ServeOptions): Promise<(() => Promise<void>) |
         const inquiry = r.status === 200 ? r.data.inquiry : undefined;
         if (inquiry && !inquiryJob) {
           inquiryJob = (async () => {
-            const result = await investigateProject(inquiry, d.spec(inquiry.agent), opts.signal);
-            if (opts.signal?.aborted) return;
+            const lease = { daemonId: opts.daemonId, id: inquiry.id, leaseId: inquiry.leaseId };
+            const report = (summary?: string) => gw.call("POST", "/api/daemon/project-inquiries/progress", { ...lease, ...(summary ? { summary } : {}) });
+            const result = await investigateProject(inquiry, d.spec(inquiry.agent), opts.signal, {
+              // 心跳只续租约；网关明确说租约丢了（409）才停手，网络抖动不算。
+              heartbeat: async () => (await report()).status !== 409,
+              progress: async (summary) => { await report(summary); },
+            });
+            // 关机或租约丢了：这次调查没有结论，不能把“被中断”当成答复发到飞书。网关会在租约到期后重派。
+            if (opts.signal?.aborted || ("interrupted" in result && result.interrupted)) return;
             const saved = await gw.call("POST", "/api/daemon/project-inquiries", {
-              daemonId: opts.daemonId, id: inquiry.id, leaseId: inquiry.leaseId, ...result,
+              daemonId: opts.daemonId, id: inquiry.id, leaseId: inquiry.leaseId, answer: result.answer, commitSha: result.commitSha,
             });
             if (saved.status !== 200 && saved.status !== 409) throw new Error("调查结果没有保存");
           })().catch(() => log("项目代码调查中断，网关会在租约到期后重派"))

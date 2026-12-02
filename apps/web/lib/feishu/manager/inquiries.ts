@@ -86,6 +86,50 @@ export async function finishProjectInquiry(db: Db, input: { id: string; leaseId:
   return !!result;
 }
 
+/** 同一次调查最多发这么多条进度，防止异常循环刷屏。 */
+const MAX_PROGRESS_MESSAGES = 20;
+
+/**
+ * 执行机每隔一会儿报一次「还在查」，租约顺延。只有租约还属于这台机器、调查没结束时才续。
+ * 返回 false 表示租约已经丢了（被别的机器接走、调查结束或权限变化），调用方应当停手。
+ */
+export async function heartbeatProjectInquiry(db: Db, input: { id: string; leaseId: string; daemonId: string }) {
+  const now = Date.now();
+  const result = await db.prepare(`WITH candidate AS (
+      SELECT i.turn_id FROM feishu_project_inquiries i ${joins}
+      WHERE i.turn_id=? AND i.machine_id=? AND i.lease_id=? AND i.finished_at IS NULL AND ${allowed}
+      FOR UPDATE OF i
+    ) UPDATE feishu_project_inquiries i SET lease_until=? FROM candidate c WHERE i.turn_id=c.turn_id RETURNING i.turn_id`)
+    .bind(input.id, input.daemonId, input.leaseId, now + INQUIRY_LEASE_MS).first();
+  return !!result;
+}
+
+/**
+ * agent 还在工作时，把已经输出的内容摘要作为话题回复发出去，让用户知道没有卡住。
+ * 租约必须仍然有效：已经被别的机器接走的调查不能再发进度。
+ */
+export async function reportProjectInquiryProgress(
+  db: Db, input: { id: string; leaseId: string; daemonId: string; summary: string },
+): Promise<{ status: "stale" | "limit" } | { status: "sent"; key: string }> {
+  const now = Date.now();
+  const row = await db.prepare(`SELECT i.turn_id,i.source_message_id,i.in_thread,t.binding_id,t.chat_id,p.name
+    FROM feishu_project_inquiries i ${joins}
+    WHERE i.turn_id=? AND i.machine_id=? AND i.lease_id=? AND i.lease_until>? AND i.finished_at IS NULL AND ${allowed}`)
+    .bind(input.id, input.daemonId, input.leaseId, now).first<{
+      turn_id: string; source_message_id: string; in_thread: boolean; binding_id: string; chat_id: string; name: string;
+    }>();
+  if (!row) return { status: "stale" };
+  const sent = await db.prepare(`SELECT COUNT(*)::int AS n FROM feishu_jobs WHERE dedupe_key LIKE ?`)
+    .bind("project-inquiry-progress:" + row.turn_id + ":%").first<{ n: number }>();
+  const count = sent?.n ?? 0;
+  if (count >= MAX_PROGRESS_MESSAGES) return { status: "limit" };
+  const key = "project-inquiry-progress:" + row.turn_id + ":" + (count + 1);
+  await enqueueReply(db, row.binding_id, row.source_message_id, row.chat_id,
+    [row.name + " · 项目 agent 还在查", "目前的进展：" + input.summary.slice(0, 600)].join("\n\n"),
+    key, { replyInThread: row.in_thread });
+  return { status: "sent", key };
+}
+
 export async function scanProjectInquiryReplies(db: Db, turnId?: string) {
   const results = (await db.prepare(`SELECT i.turn_id,i.source_message_id,i.in_thread,i.answer,i.commit_sha,t.binding_id,t.chat_id,p.name
     FROM feishu_project_inquiries i ${joins}

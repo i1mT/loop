@@ -10,7 +10,7 @@ import { Db } from "../../pg.ts";
 import { setTaskPaused } from "../../task-conversation.ts";
 import { createProject, createTask } from "../../tasks.ts";
 import { saveBinding } from "../bindings.ts";
-import { claimProjectInquiry, finishProjectInquiry } from "../manager/inquiries.ts";
+import { claimProjectInquiry, finishProjectInquiry, heartbeatProjectInquiry, reportProjectInquiryProgress } from "../manager/inquiries.ts";
 import { scanDailySummaries } from "../manager/preferences.ts";
 import { enqueue } from "../jobs/store.ts";
 import { processFeishuCallbackJob, processFeishuJobs } from "../jobs/runner.ts";
@@ -169,10 +169,38 @@ test("飞书经理消费原会话选项题，并逐项拒绝已变化的审核",
       assert.equal(inquiry.agent, "grok");
       assert.equal(inquiry.question, "订单项目在哪里解析 CSV 导出列？");
       assert.equal(await claimProjectInquiry(db, machine), null);
+
+      // 调查还在进行：心跳顺延租约，进度作为话题回复发出，换了机器或租约就不行。
+      const lease = { id: inquiry.id, daemonId: machine, leaseId: inquiry.leaseId };
+      const until = async () => Number((await db.prepare("SELECT lease_until FROM feishu_project_inquiries WHERE turn_id=?")
+        .bind(inquiry.id).first<{ lease_until: number }>())!.lease_until);
+      await db.prepare("UPDATE feishu_project_inquiries SET lease_until=? WHERE turn_id=?").bind(Date.now() + 1_000, inquiry.id).run();
+      assert.equal(await heartbeatProjectInquiry(db, { ...lease, leaseId: "expired-lease" }), false);
+      assert.equal(await heartbeatProjectInquiry(db, { ...lease, daemonId: "another-machine" }), false);
+      assert.equal(await heartbeatProjectInquiry(db, lease), true);
+      assert.ok(await until() > Date.now() + 60_000, "心跳把租约顺延到之后");
+      assert.deepEqual(await reportProjectInquiryProgress(db, { ...lease, leaseId: "expired-lease", summary: "不该发" }), { status: "stale" });
+      const first = await reportProjectInquiryProgress(db, { ...lease, summary: "已经读完 src/export.ts，正在对照 CSV 列定义。" });
+      assert.equal(first.status, "sent");
+      const second = await reportProjectInquiryProgress(db, { ...lease, summary: "解析逻辑在第 24 行，正在确认调用方。" });
+      assert.equal(second.status, "sent");
+      assert.notEqual((first as { key: string }).key, (second as { key: string }).key, "每条进度是独立的一条回复");
+      await drain();
+      const progress = calls.filter(call => call.url.endsWith("/inquiry/reply") && call.body.content?.includes("还在查"));
+      assert.equal(progress.length, 2);
+      assert.ok(progress[0].body.content!.includes("正在对照 CSV 列定义"));
+      assert.ok(progress[1].body.content!.includes("正在确认调用方"));
+      assert.ok(!calls.some(call => call.body.content?.includes("未在规定时间内")));
+      // 防刷屏：同一次调查的进度有上限。
+      for (let i = 0; i < 30; i++) await reportProjectInquiryProgress(db, { ...lease, summary: "还在查 " + i });
+      assert.deepEqual(await reportProjectInquiryProgress(db, { ...lease, summary: "再发一条" }), { status: "limit" });
+
       const result = { id: inquiry.id, daemonId: machine, leaseId: inquiry.leaseId, answer: "src/export.ts:24 定义了 CSV 列。", commitSha: "c".repeat(40) };
       assert.equal(await finishProjectInquiry(db, { ...result, leaseId: "expired-lease" }), false);
       assert.equal(await finishProjectInquiry(db, result), true);
       assert.equal(await finishProjectInquiry(db, result), false);
+      assert.equal(await heartbeatProjectInquiry(db, lease), false, "调查结束后不再续租约");
+      assert.deepEqual(await reportProjectInquiryProgress(db, { ...lease, summary: "迟到的进度" }), { status: "stale" });
       await drain();
       assert.equal(calls.filter(call => call.url.endsWith("/inquiry/reply") && call.body.content?.includes("src/export.ts:24")).length, 1);
       modelReply = { intent: "investigate" };
