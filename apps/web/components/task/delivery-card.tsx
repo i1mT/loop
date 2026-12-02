@@ -32,6 +32,8 @@ export function DeliveryCard({ task, state, canOperate, previousProduction, retr
   const [error, setError] = useState<string | null>(null);
   const [reviewing, setReviewing] = useState<ReleaseRequest | null>(null);
   const recovering = task.stage === "running" && (!!state.recovery?.length || !!previousProduction);
+  // 用户的修改意见已经记下、执行机还没取走：这时不能再合并，否则意见和合并撞车。
+  const feedbackPending = !!state.feedbackRequest;
   if (!isDeliveryStage(task.stage) && task.stage !== "published" && !recovering && !retry) return null;
   const release = state.release;
   const preview = state.previewResult;
@@ -53,6 +55,7 @@ export function DeliveryCard({ task, state, canOperate, previousProduction, retr
   return <Card className="grid min-w-0 gap-3 p-4">
     <h2 className="text-[15px] font-semibold">{recovering ? "正在修复验证问题" : task.stage === "published" ? "部署与测试结果" : stageInfo(task.stage).label}</h2>
     {task.stage === "production_review" && !release && !task.error && <p className="text-[13px] text-ink-2">预览测试已通过，正在准备生产 PR/MR。</p>}
+    {feedbackPending && <p className="rounded-control bg-signal-soft p-2.5 text-[13px] text-ink-2">已收到你的修改意见，正在回到开发。改完会重新部署预览，再等你确认合入 main。</p>}
     {(state.previewMerge || task.stage === "preview_deploy") && <PipelineRun label="预览部署" run={state.previewRun} sha={state.previewSha ?? state.previewMerge ?? undefined} />}
     {release && <div className="grid gap-2 border-t border-line pt-3">
       <div className="flex flex-wrap items-center gap-2">
@@ -60,7 +63,7 @@ export function DeliveryCard({ task, state, canOperate, previousProduction, retr
         <span className="num text-xs text-ink-2">{shortSha(release.head)}</span>
       </div>
       <p className="text-xs text-ink-2">{release.tasks.length} 个 Loop 任务随此提交发布</p>
-      {canOperate && task.stage === "production_review" && !state.productionMerge && <Button size="sm" variant="primary" onClick={() => { setError(null); setReviewing(release); }}>查看发布批次</Button>}
+      {canOperate && task.stage === "production_review" && !state.productionMerge && <Button size="sm" variant="primary" disabled={feedbackPending} onClick={() => { setError(null); setReviewing(release); }}>查看发布批次</Button>}
     </div>}
     {state.productionMerge && <PipelineRun label="生产部署" run={state.productionRun} sha={state.productionSha ?? state.productionMerge} />}
     {preview && <p className="text-xs text-ink-2">预览测试 · {state.previewPassed ? "通过" : "未通过"}</p>}

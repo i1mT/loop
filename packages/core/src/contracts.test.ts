@@ -115,3 +115,11 @@ test("统一事件：检查结果是独立的事件，不是状态", () => {
   assert.equal(parseSessionEvent({ ...base, kind: "check", payload: { name: "test", ok: true, output: "ok" } }).ok, true);
   assert.equal(parseSessionEvent({ ...base, kind: "check", payload: { name: "lint", ok: true, output: "" } }).ok, false, "未知检查名必须拒绝");
 });
+
+test("状态机：等待合入 main 时可以回到开发，用户看过预览后的修改意见靠这条边", () => {
+  assert.equal(canTransition("production_review", "running"), true);
+  // 已经开始合入生产就不能再退回：生产版本已经确定。
+  assert.equal(canTransition("production_deploy", "production_review"), true);
+  assert.equal(canTransition("production_review", "published"), false);
+  assert.equal(canTransition("production_review", "reviewing"), false);
+});

@@ -390,3 +390,64 @@ test("托管平台拒绝合并但没有冲突：先重试几次，仍然失败�
   assert.equal(stopped.state.productionMergeRetries, 0);
   assert.equal(f.prompts.length, 0);
 });
+
+// ---- 用户在预览阶段提了修改意见：回到开发，改完重新走预览 ----
+
+async function feedbackFixture(stage: DeliveryStage) {
+  const forge = new DeploymentForge();
+  const githubRepo = "example/demo";
+  const dataDir = tempDir("loop-delivery-feedback-");
+  const repoDir = await forge.ensureCheckout({ githubRepo, dataDir });
+  const wt = await createWorktree({ repo: repoDir, dataDir, taskId: "feedback", mainRef: "origin/main" });
+  writeFileSync(join(wt.path, "change.txt"), "change");
+  git(wt.path, "add", ".");
+  git(wt.path, "commit", "-m", "change");
+  git(wt.path, "push", "origin", "HEAD:dev");
+  await forge.fetch(repoDir);
+  const sha = forge.remoteHead("dev")!;
+  const env = { url: "https://example.com", username: "tester", password: "demo password", workflow: "deploy.yml" };
+  const tested: string[] = [];
+  const run = (state: DeliveryState, at: DeliveryStage = stage) => advanceDelivery({
+    stage: at, state, settings: { preview: env, production: env }, forge, githubRepo, repoDir, wt, prNumber: 1, head: null,
+    candidates: async () => [], reserveRetry: async () => "reserved", check: async () => {}, active: () => true,
+    test: async (prompt) => { tested.push(prompt); return { verdict: "passed", output: "通过" }; },
+  });
+  return { forge, sha, run, tested };
+}
+
+for (const stage of ["production_review", "preview_test", "preview_deploy"] as const) {
+  test(`${stage} 收到修改意见：回到开发，形状与预览失败一致，复用同一条返工路径`, async () => {
+    const f = await feedbackFixture(stage);
+    const request = { id: "feedback-1", at: 1_700_000_000_000 };
+    const step = await f.run({ previewMerge: f.sha, previewSha: f.sha, previewPassed: true, feedbackRequest: request });
+    assert.equal(step.next, "running");
+    assert.equal(step.state.previewMerge, null, "清掉预览合入，网关据此重置 PR、daemon 据此重建工作树");
+    assert.equal(step.state.includedPreviewMerge, f.sha);
+    assert.equal(step.state.previewPassed, false);
+    assert.equal(step.state.release, null);
+    assert.equal(step.state.productionApproval, null);
+    assert.equal(step.state.feedbackRequest, null, "标记用掉就清，同一条意见不会触发两次");
+    assert.ok(step.repair && /修改意见/.test(step.repair));
+    assert.ok(!step.repairProduction, "这是预览返工，不是生产返工");
+    const recorded = step.state.recovery?.at(-1);
+    assert.equal(recorded?.action, "feedback");
+    assert.equal(recorded?.environment, "preview");
+    assert.equal(recorded?.requestId, "feedback-1");
+    assert.equal(f.tested.length, 0, "不会再拿旧版本去测一次");
+  });
+}
+
+test("没有意见标记时不受影响：等待合入 main 的任务照常准备发布 MR", async () => {
+  const f = await feedbackFixture("production_review");
+  const step = await f.run({ previewMerge: f.sha, previewSha: f.sha, previewPassed: true });
+  assert.notEqual(step.next, "running");
+  assert.ok(step.state.release, "照常创建发布 MR");
+});
+
+test("已经合入生产的任务忽略意见标记，不会被退回开发", async () => {
+  const f = await feedbackFixture("production_review");
+  const step = await f.run({ previewMerge: f.sha, previewSha: f.sha, productionMerge: f.sha, feedbackRequest: { id: "late", at: 1 } }, "production_review");
+  assert.equal(step.next, "production_deploy", "生产已合入，以事实为准");
+  const deploying = await f.run({ previewMerge: f.sha, productionMerge: f.sha, productionSha: f.sha, feedbackRequest: { id: "late", at: 1 } }, "production_deploy");
+  assert.notEqual(deploying.next, "running");
+});

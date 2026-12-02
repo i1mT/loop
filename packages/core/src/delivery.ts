@@ -39,7 +39,7 @@ export interface DeliveryRecovery {
   retryKey?: string;
   requestId?: string;
   sentAt?: number;
-  action: "retry" | "repair" | "blocked";
+  action: "retry" | "repair" | "blocked" | "feedback";
   reason: string;
 }
 
@@ -52,6 +52,8 @@ export interface ReleaseRequest {
 
 export interface DeliveryState {
   retryDeployment?: string | null;
+  /** 用户在预览阶段提了修改意见，等执行机取走后回到开发。收件箱里的原话由网关保存。 */
+  feedbackRequest?: { id: string; at: number } | null;
   previewMerge?: string | null;
   includedPreviewMerge?: string;
   repairCount?: number;

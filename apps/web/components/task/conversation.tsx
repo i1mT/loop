@@ -14,7 +14,7 @@ import { Textarea } from "@/components/ui/field.tsx";
 import { useToast } from "@/components/ui/toast.tsx";
 import { ApiError, apiPost, mutate } from "@/lib/client-api.ts";
 import { fold, type Ev, type Item, type Pending } from "@/lib/session-fold.ts";
-import { SESSION_STATE_LABEL, startsNewRound, type TaskProgress } from "@/lib/status.ts";
+import { SESSION_STATE_LABEL, productionStarted, revisesPreview, startsNewRound, type TaskProgress } from "@/lib/status.ts";
 import type { TaskItem } from "@/lib/types.ts";
 
 const TOOL_STATUS: Record<string, string> = { pending: "等待", in_progress: "进行中", completed: "完成", failed: "失败" };
@@ -183,6 +183,8 @@ export function Conversation({ task, canOperate, events, questions = [], pending
   const taskId = task.id;
   const newRound = startsNewRound(task.stage, !!task.merge_sha);
   const sendingAfterPublish = task.stage === "publishing";
+  const revisingPreview = revisesPreview(task.stage);
+  const productionRunning = productionStarted(task.stage);
   const toast = useToast();
   const { items } = useMemo(() => fold(events), [events]);
   const [text, setText] = useState("");
@@ -262,11 +264,12 @@ export function Conversation({ task, canOperate, events, questions = [], pending
     setSendError(null);
     setBusy(true);
     try {
-      const result = await apiPost<{ deferred: boolean }>(`/api/tasks/${taskId}/reply`, { text });
+      const result = await apiPost<{ deferred: boolean; feedback?: boolean }>(`/api/tasks/${taskId}/reply`, { text });
       if (draft.current === text) updateDraft("");
       goToLatest();
       mutate("/api/tasks");
       if (result.deferred) toast("ok", "消息已保存，当前发布结束后交给智能体继续开发");
+      else if (result.feedback) toast("ok", "已收到你的意见，几秒后任务回到开发，改完会重新部署预览");
       reload();
     } catch (e) {
       setSendError(e instanceof ApiError ? e.message : "消息发送失败，请重试。");
@@ -300,6 +303,8 @@ export function Conversation({ task, canOperate, events, questions = [], pending
   const empty = !items.length && !pendingMessages.length && !questions.length && !hasMore;
   const hint = sendingAfterPublish
     ? "本次发布结束后处理"
+    : revisingPreview ? "发送后任务回到开发，改完重新部署预览，再等你确认合入 main"
+    : productionRunning ? "生产正在合入，这一轮不能再改；发布完成后再发消息开新一轮"
     : newRound ? "在原会话中继续开发，新改动会另开 PR" : null;
 
   return (

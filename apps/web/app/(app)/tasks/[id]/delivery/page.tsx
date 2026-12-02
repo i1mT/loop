@@ -6,7 +6,7 @@ import { useTaskCtx } from "@/components/task/task-context.tsx";
 import { Badge } from "@/components/coss/controls/badge";
 import { shortSha } from "@/lib/format.ts";
 
-const RECOVERY_LABEL = { retry: "重跑流水线", repair: "交给原会话修复", blocked: "需要处理" } as const;
+const RECOVERY_LABEL = { retry: "重跑流水线", repair: "交给原会话修复", blocked: "需要处理", feedback: "按你的意见修改" } as const;
 
 function ReportSection({ title, status, children }: { title: string; status?: ReactNode; children: ReactNode }) {
   return (

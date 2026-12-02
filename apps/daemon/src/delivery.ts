@@ -53,6 +53,11 @@ export async function advanceDelivery(ctx: DeliveryContext): Promise<DeliverySte
     const reconciled = await observeMerges(ctx);
     if (reconciled) return reconciled;
   }
+  // 用户在预览阶段提了修改意见：回到开发，改完重新合入 dev、部署预览、复测。
+  // 放在合入检查之后，外部已经合入 main 的以事实为准，不退回。
+  if (state.feedbackRequest && ["preview_deploy", "preview_test", "production_review"].includes(stage) && !state.productionMerge) {
+    return feedbackStep(ctx);
+  }
   if (stage === "preview_deploy" && !state.previewMerge) {
     if (ctx.blockedError) return blocked();
     if (!ctx.prNumber || !ctx.head) throw new Error("缺少任务 PR/MR 或提交");
@@ -360,6 +365,30 @@ const MAX_UNCLEAR_TESTS = 2;
 const MAX_MAIN_SYNC_ATTEMPTS = 3;
 /** 托管平台拒绝合并但没有检测到冲突时（例如仍在计算能否合并）再试几次，仍然失败才交给人。 */
 const MAX_MERGE_RETRIES = 3;
+
+/**
+ * 把用户的意见当作一次人工发起的预览返工。形状与预览测试失败完全一样（回到 running、清掉 previewMerge、
+ * 带一条修复消息），所以工作树对齐最新 dev、删除旧的远端分支、重新交 PR 这些已经验证过的步骤全部复用。
+ * 用户的原话已经在会话收件箱里，这里的消息只交代背景，不重复内容。
+ */
+function feedbackStep(ctx: DeliveryContext): DeliveryStep {
+  const { state, stage } = ctx;
+  const request = state.feedbackRequest!;
+  const sha = state.previewMerge ?? state.includedPreviewMerge ?? "";
+  const recovery: DeliveryRecovery[] = [...(state.recovery ?? []), {
+    environment: "preview", sha, action: "feedback", requestId: request.id, sentAt: request.at,
+    reason: "用户在预览阶段提了修改意见",
+  }];
+  return {
+    next: "running",
+    state: {
+      ...state, feedbackRequest: null, recovery,
+      previewMerge: null, includedPreviewMerge: state.previewMerge ?? state.includedPreviewMerge,
+      previewPassed: false, release: null, productionApproval: null,
+    },
+    repair: `用户看过${stage === "production_review" ? "预览环境" : "当前的预览"}后提了修改意见，原话在下面的消息里。请基于最新 dev 修改，完成后照常交接。Loop 会重新合入 dev、部署预览并复测，生产合并仍需用户确认。\n\n这是用户的新要求，以它为准，不要因为之前的预览测试已经通过就忽略。`,
+  };
+}
 
 function requestRepair(ctx: DeliveryContext, environment: DeliveryRecovery["environment"], sha: string, reason: string, state: DeliveryState, runId?: string): DeliveryStep {
   const repairCount = ctx.state.repairCount ?? 0;

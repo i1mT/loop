@@ -95,7 +95,7 @@ async function reviewReply(input: TurnInput, scope: ManagerScope, previous: Prev
       else {
         const { sendTaskReply } = await import("../../task-conversation.ts");
         const sent = await sendTaskReply(task.id, detail, "manager:" + job.id + ":" + index);
-        outcome = sent.ok ? "修改意见已送入原会话收件箱" : sent.error;
+        outcome = sent.ok ? replyOutcome(sent, "修改意见已送入原会话收件箱") : sent.error;
       }
     }
     results.push((index + 1) + ". " + item.title + " · " + outcome);
@@ -165,7 +165,7 @@ async function executeCommand(input: TurnInput, scope: ManagerScope, command: Ma
       if (command.intent === "reply") {
         const { sendTaskReply } = await import("../../task-conversation.ts");
         const result = await sendTaskReply(task.id, command.text!, "manager:" + job.id);
-        return { reply: result.ok ? (result.deferred ? "已记录，当前发布结束后交回原智能体。" : "已送入「" + task.title + "」的会话收件箱。") : result.error };
+        return { reply: result.ok ? replyOutcome(result, "已送入「" + task.title + "」的会话收件箱。") : result.error };
       }
       if (command.intent === "watch") {
         await db.prepare(`INSERT INTO feishu_release_watches(binding_id,task_id,round,user_id,chat_id,message_id,in_thread) VALUES(?,?,?,?,?,?,?)
@@ -221,6 +221,13 @@ export function withEvidence(body: string, evidence: string | undefined): string
   if (room <= EVIDENCE_CLIPPED.length) return body;
   const clipped = evidence.length > room ? evidence.slice(0, room - EVIDENCE_CLIPPED.length) + EVIDENCE_CLIPPED : evidence;
   return body + EVIDENCE_HEADING + clipped;
+}
+
+/** 发给任务的消息落到哪里：预览阶段的意见会让任务回到开发，要明确告诉用户，不要说成「送入收件箱」。 */
+function replyOutcome(result: { deferred?: boolean; feedback?: boolean }, normal: string) {
+  if (result.feedback) return "已收到修改意见，任务几秒后回到开发，改完会重新部署预览，再等你确认合入 main。";
+  if (result.deferred) return "已记录，当前发布结束后交回原智能体。";
+  return normal;
 }
 
 export async function managerTurn(input: TurnInput): Promise<void> {

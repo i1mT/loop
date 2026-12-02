@@ -1,6 +1,6 @@
 import { getDb, now } from "./db.ts";
 import { stageChange } from "./feishu/jobs/context.ts";
-import { canResumeWork, previousTaskStage, resumesClosedTask, revisesReview, startsNewRound, type ReturnStage } from "./status.ts";
+import { canResumeWork, previousTaskStage, productionStarted, resumesClosedTask, revisesPreview, revisesReview, startsNewRound, type ReturnStage } from "./status.ts";
 import { getTask, type TaskRow } from "./tasks.ts";
 
 /** 阶段变化与消息一同保存。发送和发布领取同时发生时，以先写入的阶段为准。 */
@@ -86,6 +86,16 @@ export async function sendTaskReply(taskId: string, text: string, key?: string) 
     if (!task) return { ok: false, status: 404, error: "任务不存在" } as const;
     if (key && await (await getDb()).prepare("SELECT id FROM inbox WHERE task_id=? AND dedupe_key=?").bind(taskId, key).first())
       return { ok: true, deferred: task.stage === "publishing", round: task.round } as const;
+    // 预览阶段提的意见：记下来，由执行机取走后回到开发，改完重新走预览。
+    if (revisesPreview(task.stage)) {
+      const saved = await saveFeedbackRequest(task, text, key);
+      if (saved) return { ok: true, deferred: false, round: task.round, feedback: true } as const;
+      continue;
+    }
+    // 已经在合入生产：版本已经确定，不打断。明确告诉用户，而不是悄悄存起来。
+    if (productionStarted(task.stage)) {
+      return { ok: false, status: 409, error: "已经开始合入生产，这一轮不能再改。生产发布完成后，可以再发消息开新一轮。" } as const;
+    }
     if (await updateConversation(task, "send", text, key)) {
       const deferred = task.stage === "publishing";
       const round = task.round + Number(startsNewRound(task.stage, !!task.merge_sha));
@@ -93,6 +103,37 @@ export async function sendTaskReply(taskId: string, text: string, key?: string) 
     }
   }
   return { ok: false, status: 409, error: "任务状态刚刚发生变化，请再发送一次" } as const;
+}
+
+/**
+ * 预览阶段的修改意见：消息、意见标记和唤醒在同一个事务里保存。
+ * 标记写在发布状态里，执行机下一次推进发布时读到它，返回「回到开发」的步骤，
+ * 之后和预览测试失败走同一条路径：工作树对齐最新 dev、原会话里改、重新合入 dev、部署预览、复测。
+ * 同一时刻多条意见合并成一次返工，所有消息按顺序交给智能体。
+ */
+async function saveFeedbackRequest(task: TaskRow, text: string, key?: string) {
+  const db = await getDb();
+  const at = now();
+  const result = await db.batchReturning([
+    db.prepare(`SELECT pg_advisory_xact_lock(hashtextextended('delivery:' || project_id, 0)) FROM tasks WHERE id=?`).bind(task.id),
+    db.prepare(`WITH target AS (
+      SELECT t.id,t.round FROM tasks t JOIN task_delivery d ON d.task_id=t.id AND d.round=t.round
+      WHERE t.id=? AND t.stage=? AND t.round=? AND d.state->>'productionMerge' IS NULL
+      FOR UPDATE OF t,d
+    ), message AS (
+      INSERT INTO inbox(task_id,kind,body,created_at,after_publish,dedupe_key)
+      SELECT id,'message',?,?,1,? FROM target ON CONFLICT DO NOTHING
+    ), marked AS (
+      UPDATE task_delivery d SET next_at=0,state=d.state || jsonb_build_object('feedbackRequest',
+        COALESCE(d.state->'feedbackRequest',jsonb_build_object('id',?::text,'at',?::bigint)))
+      FROM target x WHERE d.task_id=x.id AND d.round=x.round
+    ), activity AS (
+      INSERT INTO notifications(task_id,kind,body,created_at)
+      SELECT id,'feedback','已收到你的修改意见，正在回到开发，改完会重新部署预览。',? FROM target
+    ) SELECT id FROM target`)
+      .bind(task.id, task.stage, task.round, text, at, key ?? null, crypto.randomUUID(), at, at),
+  ]);
+  return result[1].rowCount === 1;
 }
 
 /** 人工重试和会话留言使用同一条开发接续路径。已存在的会话必须接着用。 */

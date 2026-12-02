@@ -65,6 +65,8 @@ export async function reportDelivery(leaseId: string, report: DeliveryReport): P
   ), repair AS (
     INSERT INTO inbox(task_id,kind,body,created_at)
     SELECT id,'message',?,? FROM moved WHERE ?::text IS NOT NULL
+  ), feedback AS (
+    UPDATE inbox SET after_publish=0 WHERE task_id IN (SELECT id FROM moved) AND after_publish=1 AND kind='message' AND ?
   ), released AS (
     UPDATE leases SET released=1 WHERE id=? AND EXISTS(SELECT 1 FROM moved)
   ), included AS (
@@ -80,7 +82,7 @@ export async function reportDelivery(leaseId: string, report: DeliveryReport): P
     repairProduction, state.productionMerge ?? null, repairProduction, state.productionMerge ?? null, at, resetTaskPr,
     report.next === "running", resetTaskPr, resetTaskPr,
     state.repairCount ?? 0, JSON.stringify(state.repairReasons ?? []), repairProduction,
-    report.repair ?? null, at, report.repair ?? null, leaseId,
+    report.repair ?? null, at, report.repair ?? null, report.next === "running", leaseId,
     state.productionMerge ?? null, JSON.stringify(state.release ?? null), JSON.stringify(state.release?.tasks ?? []), state.productionMerge ?? null,
   );
   const results = await db.batchReturning([projectLock(db, lease.task_id), notificationContext(db, lease.task_id, report.error ?? ""), statement]);

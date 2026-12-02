@@ -42,7 +42,8 @@ const EDGES: Record<Stage, readonly Stage[]> = {
   publish_review: ["published", "failed"],
   preview_deploy: ["preview_test", "running", "production_deploy", "cancelled"],
   preview_test: ["preview_deploy", "production_review", "running", "production_deploy", "cancelled"],
-  production_review: ["production_deploy", "cancelled"],
+  // 用户看过预览后提了修改意见：回到 running，改完重新合入 dev、部署预览、复测。
+  production_review: ["production_deploy", "running", "cancelled"],
   production_deploy: ["running", "production_test", "production_review", "cancelled"],
   production_test: ["running", "published", "production_deploy", "cancelled"],
   published: [],

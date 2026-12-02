@@ -84,6 +84,10 @@ export function previousTaskStage(stage: Stage, merged: boolean): ReturnStage | 
 
 export const resumesClosedTask = (s: Stage): boolean => s === "failed" || s === "rejected" || s === "cancelled";
 export const revisesReview = (s: Stage): boolean => s === "reviewing" || s === "approved" || s === "plan_reviewing";
+/** 预览阶段（含等待合入 main）提的意见：回到开发，改完重新走预览。 */
+export const revisesPreview = (s: Stage): boolean => s === "preview_deploy" || s === "preview_test" || s === "production_review";
+/** 已经开始合入生产：生产版本已经确定，不能再被意见打断，消息留到这轮发布结束后另开一轮。 */
+export const productionStarted = (s: Stage): boolean => s === "production_deploy" || s === "production_test";
 export const canDrainWorkInbox = (s: Stage): boolean => !TERMINAL.has(s) && s !== "publishing" && s !== "publish_review" && !isDeliveryStage(s);
 /** 任务可以取消（由状态机决定） */
 export const canCancel = (s: Stage): boolean => canTransition(s, "cancelled");
