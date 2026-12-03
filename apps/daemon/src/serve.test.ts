@@ -490,3 +490,72 @@ test("交接前的检查命令弄脏了工作树：先让智能体处理一次�
     await once(server, "close");
   }
 });
+
+test("预览阶段收到修改意见：回到开发时工作树对齐最新 dev，旧分支删除，且不发多余的说明", async () => {
+  const forge = new FakeForge();
+  const dataDir = tempDir("loopd-feedback-");
+  const repo = await forge.ensureCheckout({ githubRepo: "example/demo", dataDir });
+  git(repo, "push", "origin", "HEAD:dev");
+  const specs = { fake: FAKE_SPEC };
+  const daemon = new LoopDaemon({ dataDir, specs });
+  const sid = await daemon.start({ taskId: "feedback", repo, agent: "fake", prompt: "你好", mainRef: "origin/main" });
+  await daemon.waitFor(sid);
+  const meta = daemon.store.getMeta(sid)!;
+  // 任务分支上有一个提交并已推送，dev 随后前进：模拟「已合入 dev、预览通过」后别人又合了新内容。
+  writeFileSync(join(meta.cwd, "mine.txt"), "我的改动\n");
+  git(meta.cwd, "add", ".");
+  git(meta.cwd, "commit", "-m", "我的改动");
+  git(meta.cwd, "push", "origin", `HEAD:refs/heads/${meta.branch}`);
+  const mine = git(meta.cwd, "rev-parse", "HEAD").trim();
+  git(meta.cwd, "push", "origin", "HEAD:refs/heads/dev", "--force");
+  const latestDev = forge.remoteHead("dev")!;
+  await daemon.close();
+
+  const controller = new AbortController();
+  const environment = { url: "https://example.com", username: "tester", password: "fixture", workflow: "deploy.yml" };
+  let claimed = false;
+  let reported: { next: string; repair?: string; error?: string; state: { previewMerge?: string | null; feedbackRequest?: unknown; recovery?: { action: string }[] } } | undefined;
+  const server = createServer(async (req, res) => {
+    const chunks: Buffer[] = [];
+    for await (const part of req) chunks.push(Buffer.from(part));
+    let payload: unknown = { ok: true };
+    if (req.url === "/api/daemon/claim") {
+      payload = { claim: claimed ? null : { leaseId: "feedback-lease", task: {
+        id: "feedback", sessionId: sid, job: "delivery", githubRepo: "example/demo", prNumber: 1, headSha: mine,
+        delivery: {
+          stage: "production_review",
+          settings: { preview: environment, production: environment },
+          state: { previewMerge: mine, previewSha: mine, previewPassed: true, feedbackRequest: { id: "feedback-1", at: 1 } },
+        },
+      } } };
+      claimed = true;
+    } else if (req.url?.endsWith("/delivery")) {
+      reported = JSON.parse(Buffer.concat(chunks).toString());
+      controller.abort();
+    }
+    res.writeHead(200, { "content-type": "application/json" });
+    res.end(JSON.stringify(payload));
+  });
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  const timer = setTimeout(() => controller.abort(), 12_000);
+  try {
+    const { port } = server.address() as { port: number };
+    await serve({ gateway: `http://127.0.0.1:${port}`, token: "fixture", daemonId: "fixture", dataDir, specs, forge, tickMs: 10, signal: controller.signal, log: () => {} });
+    assert.ok(reported, "执行机回报了结果");
+    assert.equal(reported.next, "running");
+    assert.equal(reported.repair, undefined, "不额外发说明，用户的原话就是指令");
+    assert.equal(reported.state.previewMerge, null);
+    assert.equal(reported.state.feedbackRequest, null);
+    assert.equal(reported.state.recovery?.at(-1)?.action, "feedback");
+    const after = new LoopDaemon({ dataDir, specs });
+    const updated = after.store.getMeta(sid)!;
+    assert.equal(updated.base, latestDev, "工作树基线对齐到最新 dev");
+    assert.equal(git(updated.cwd, "rev-parse", "HEAD").trim(), latestDev, "工作树真的被重置到最新 dev，不是只改了记录");
+    assert.equal(forge.remoteHead(meta.branch), null, "旧的远端任务分支已删除，改完重新提 PR");
+  } finally {
+    clearTimeout(timer);
+    server.close();
+    await once(server, "close");
+  }
+});

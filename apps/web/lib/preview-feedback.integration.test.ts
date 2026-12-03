@@ -54,7 +54,7 @@ for (const stage of ["production_review", "preview_test", "preview_deploy"] as c
 
     // 执行机读到标记，按「预览返工」的形状回报。
     const reported = await reportDelivery(lease.leaseId, {
-      daemonId: id, round: 1, stage, next: "running", repair: "用户看过预览后提了修改意见。",
+      daemonId: id, round: 1, stage, next: "running",
       state: { ...state, feedbackRequest: null, previewMerge: null, includedPreviewMerge: sha, previewPassed: false, release: null, productionApproval: null,
         recovery: [{ environment: "preview", sha, action: "feedback", reason: "用户在预览阶段提了修改意见" }] },
     });
@@ -69,7 +69,8 @@ for (const stage of ["production_review", "preview_test", "preview_deploy"] as c
     const userMessages = bodies.filter((body) => body.includes("按钮颜色再深一点") || body.includes("暗色主题"));
     assert.equal(userMessages.length, 2, "两条原话都交给了原会话");
     assert.ok(bodies.findIndex((b) => b.includes("按钮颜色")) < bodies.findIndex((b) => b.includes("暗色主题")), "按发送顺序");
-    assert.ok(bodies.some((body) => body.includes("修改意见")), "还有一条交代背景的说明");
+    assert.equal(inbox.length, 2, "只有用户的两条原话，没有额外的说明");
+    assert.ok(!bodies.some((body) => body.includes("请基于最新 dev 修改")), "不再有「用户提了意见」这类多余的说明");
     const notes = (await db.prepare("SELECT body FROM notifications WHERE task_id=? AND kind='feedback'").bind(task.id).all<{ body: string }>()).results;
     assert.equal(notes.length, 2, "页面能看到“已收到意见”的提示");
   });

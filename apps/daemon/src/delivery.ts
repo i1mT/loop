@@ -367,12 +367,15 @@ const MAX_MAIN_SYNC_ATTEMPTS = 3;
 const MAX_MERGE_RETRIES = 3;
 
 /**
- * 把用户的意见当作一次人工发起的预览返工。形状与预览测试失败完全一样（回到 running、清掉 previewMerge、
- * 带一条修复消息），所以工作树对齐最新 dev、删除旧的远端分支、重新交 PR 这些已经验证过的步骤全部复用。
- * 用户的原话已经在会话收件箱里，这里的消息只交代背景，不重复内容。
+ * 把用户的意见当作一次人工发起的预览返工。状态形状与预览测试失败一致（回到 running、清掉 previewMerge），
+ * 所以工作树对齐最新 dev、删除旧的远端分支、重新交 PR 这些已经验证过的步骤全部复用。
+ *
+ * 不再额外发一条说明：用户的原话已经在会话收件箱里，它本身就是对智能体的指令，
+ * 再补一段「用户提了意见，请修改」没有增加任何信息，还会排在原话之后打乱对话顺序。
+ * 交付后 Loop 重新合入 dev、部署预览并复测是固定流程，智能体不需要被告知。
  */
 function feedbackStep(ctx: DeliveryContext): DeliveryStep {
-  const { state, stage } = ctx;
+  const { state } = ctx;
   const request = state.feedbackRequest!;
   const sha = state.previewMerge ?? state.includedPreviewMerge ?? "";
   const recovery: DeliveryRecovery[] = [...(state.recovery ?? []), {
@@ -386,7 +389,6 @@ function feedbackStep(ctx: DeliveryContext): DeliveryStep {
       previewMerge: null, includedPreviewMerge: state.previewMerge ?? state.includedPreviewMerge,
       previewPassed: false, release: null, productionApproval: null,
     },
-    repair: `用户看过${stage === "production_review" ? "预览环境" : "当前的预览"}后提了修改意见，原话在下面的消息里。请基于最新 dev 修改，完成后照常交接。Loop 会重新合入 dev、部署预览并复测，生产合并仍需用户确认。\n\n这是用户的新要求，以它为准，不要因为之前的预览测试已经通过就忽略。`,
   };
 }
 

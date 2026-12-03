@@ -427,7 +427,7 @@ for (const stage of ["production_review", "preview_test", "preview_deploy"] as c
     assert.equal(step.state.release, null);
     assert.equal(step.state.productionApproval, null);
     assert.equal(step.state.feedbackRequest, null, "标记用掉就清，同一条意见不会触发两次");
-    assert.ok(step.repair && /修改意见/.test(step.repair));
+    assert.equal(step.repair, undefined, "不再额外发一条说明：用户的原话就是指令，说明排在原话之后还会打乱顺序");
     assert.ok(!step.repairProduction, "这是预览返工，不是生产返工");
     const recorded = step.state.recovery?.at(-1);
     assert.equal(recorded?.action, "feedback");

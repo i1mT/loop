@@ -1397,7 +1397,9 @@ async function runDelivery(ctx: Ctx, claim: Claim, lease: PublishLease): Promise
       },
       test: (prompt) => runReportedStage(ctx.d, sid, prompt, PUBLISH_TIMEOUT_MS, () => !lease.lost),
     });
-    if (step.repair && !step.repairProduction && step.state.previewMerge === null) {
+    // 预览返工（测试失败或用户提了意见）：回到开发前把工作树对齐最新 dev。
+    // 以状态为准，不看有没有修复说明——用户的意见返工没有说明，原话已经在收件箱里。
+    if (step.next === "running" && !step.repairProduction && step.state.previewMerge === null) {
       await forge.fetch(meta.repo);
       if (lease.lost) return "failed";
       const base = await startNewRound(meta.cwd, "dev");
